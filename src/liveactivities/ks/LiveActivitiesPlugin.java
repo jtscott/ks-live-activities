@@ -39,18 +39,18 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
     private Settings settings;
     private int saverRevision;
     private int appearanceRevision;
+    private boolean awaitingAlarm;
+    private boolean alarmActive;
     /** [text, background] while the Clock shows its Night colors, else null. */
     private int[] night;
-    /**
-     * The Clock hides its widgets at night (Hide widgets and At a Glance), the screen is blanked, or Now Playing or an
-     * alarm is on screen: the cards hide too.
-     */
+    /** The appearance hides widgets, blanks the screen or shows Now Playing. */
     private boolean cleared;
     /** Hidden while KS says whether the screensaver still runs, after whatever cleared the cards let go or the view went. */
     private boolean held;
     /** The last appearance had a view, so a null view next means the screensaver is ending or turning Dim. */
     private boolean viewed;
-    private boolean saverActive;
+    /** Null until KS answers or sends the first screensaver state. */
+    private Boolean saverActive;
     private boolean previewing;
     /** Entities subscribed now. An event for any other is late and ignored. */
     private final Set<String> subscribed = new LinkedHashSet<>();
@@ -87,6 +87,12 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         settings = Settings.parse(values);
         host.subscribe(SAVER_EVENT);
         try {
+            host.subscribe("alarm.state");
+            awaitingAlarm = true;
+        } catch (IllegalArgumentException olderHost) {
+            // KS before 2026.11.30 has no alarm events.
+        }
+        try {
             host.subscribe(APPEARANCE_EVENT);
             final int seen = appearanceRevision;
             host.executeCommand("getScreensaverAppearance", Collections.<String, Object>emptyMap(), (ok, data, error) -> {
@@ -98,15 +104,8 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         } catch (IllegalArgumentException olderHost) {
             // KS 2026.10.39 and older ignore minAppVersion and know no such event: the cards keep their own colors.
         }
-        final int revision = saverRevision;
-        host.executeCommand("isScreensaverActive", Collections.<String, Object>emptyMap(), (ok, data, error) -> {
-            synchronized (this) {
-                // An event that arrived after the read was sent is newer, so it wins.
-                if (!alive || revision != saverRevision || !ok) return;
-                saverActive = Boolean.TRUE.equals(data);
-                refresh();
-            }
-        });
+        ask(host, saverRevision, 0);
+        readAlarm(host, 1);
         refresh();
     }
 
@@ -135,6 +134,8 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         } else if (event.equals("ks." + APPEARANCE_EVENT)) {
             appearanceRevision++;
             appearance(payload);
+        } else if (event.equals("ks.alarm.state")) {
+            alarm(payload.get("phase"));
         } else if (event.startsWith("ks." + ENTITY_EVENT)) {
             String id = event.substring(("ks." + ENTITY_EVENT).length());
             if (!subscribed.contains(id)) return; // a late event for an entity no card reads now
@@ -210,49 +211,88 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         refresh();
     }
 
+    private synchronized void readAlarm(final PluginHost host, final int delaySeconds) {
+        if (!alive || !awaitingAlarm) return;
+        try {
+            host.executeCommand("getAlarmState", Collections.<String, Object>emptyMap(), (ok, data, error) -> {
+                synchronized (this) {
+                    if (!alive || !awaitingAlarm) return; // An event already supplied a newer phase.
+                    if (ok && data instanceof Map && alarm(((Map<?, ?>) data).get("phase"))) return;
+                    retryAlarm(host, delaySeconds);
+                }
+            });
+        } catch (IllegalStateException busy) {
+            retryAlarm(host, delaySeconds);
+        }
+    }
+
+    private void retryAlarm(PluginHost host, int delaySeconds) {
+        later.run(() -> readAlarm(host, Math.min(30, delaySeconds * 2)), delaySeconds * 1000L);
+    }
+
+    private boolean alarm(Object phase) {
+        boolean active = "sunrise".equals(phase) || "ringing".equals(phase);
+        if (!active && !"snoozed".equals(phase) && !"idle".equals(phase)) return false;
+        if (awaitingAlarm || active != alarmActive) {
+            boolean wasActive = alarmActive;
+            awaitingAlarm = false;
+            alarmActive = active;
+            visibility(wasActive);
+        }
+        return true;
+    }
+
     private void appearance(Map<?, ?> appearance) {
         boolean wasCleared = cleared, wasViewed = viewed;
         Object view = appearance.get("view");
         viewed = view != null;
         night = night(appearance);
-        // The Clock hides its widgets at night, or the screen is blanked (Night mode's black screen-off, the screen-off
-        // timer), where KS draws nothing of its own. Now Playing, alone or beside the screensaver, keeps its controls
-        // clear, and so does an alarm showing on it (KS releases that report it).
         cleared = Boolean.TRUE.equals(appearance.get("widgetsHidden")) || "blank".equals(view)
-            || Boolean.TRUE.equals(appearance.get("nowPlaying")) || Boolean.TRUE.equals(appearance.get("alarm"));
-        // KS undoes what hid the cards, and clears the view, a few steps before it says the screensaver ended: a
-        // dismissed face loses its view and its night colors, and Now Playing ending its own session drops nowPlaying
-        // while the view still shows. A Dim screensaver has no view either. So whenever the cards would come back or the
-        // view goes, they stay hidden until KS answers whether the screensaver still runs; each appearance in the
-        // meantime asks again, and only the latest answer counts.
-        held = !cleared && saverActive && (wasCleared || held || (wasViewed && view == null));
-        if (held) ask(host, saverRevision, appearanceRevision, 0);
+            || Boolean.TRUE.equals(appearance.get("nowPlaying"));
+        visibility(wasCleared || (wasViewed && view == null));
+    }
+
+    private void visibility(boolean confirmSaver) {
+        // KS can clear its face or end an alarm just before announcing the screensaver has ended.
+        if (held || confirmSaver) {
+            saverRevision++;
+            held = !alarmActive && !cleared && !Boolean.FALSE.equals(saverActive);
+            if (held) ask(host, saverRevision, 0);
+        }
         refresh();
     }
 
     /**
-     * Asks KS whether the screensaver still runs, for the hold. KS refuses while the plugin's own requests fill its
+     * Reads the screensaver state at startup or before restoring cards. KS refuses while the plugin's own requests fill its
      * budget. Each of those answers or times out within 30 seconds (Home Assistant calls; KS commands within 10) and
      * frees its slot once its callback has run, so retries a second apart get through. After 40 the cards wait for KS's next screensaver event.
      */
-    private void ask(final PluginHost host, final int revision, final int seen, final int attempt) {
+    private void ask(final PluginHost host, final int revision, final int attempt) {
         try {
             host.executeCommand("isScreensaverActive", Collections.<String, Object>emptyMap(), (ok, data, error) -> {
                 synchronized (this) {
-                    // A newer state event has decided, or a newer appearance asked again.
-                    if (!alive || revision != saverRevision || seen != appearanceRevision) return;
-                    if (ok) saverActive = Boolean.TRUE.equals(data);
+                    // A new event or confirmation supersedes this read.
+                    if (!alive || revision != saverRevision) return;
+                    if (!ok || !(data instanceof Boolean)) {
+                        retrySaver(host, revision, attempt);
+                        return;
+                    }
+                    saverActive = Boolean.TRUE.equals(data);
                     held = false;
                     refresh();
                 }
             });
         } catch (IllegalStateException busy) {
-            if (attempt < 40) later.run(() -> {
-                synchronized (this) {
-                    if (alive && revision == saverRevision && seen == appearanceRevision) ask(host, revision, seen, attempt + 1);
-                }
-            }, 1_000);
+            retrySaver(host, revision, attempt);
         }
+    }
+
+    private void retrySaver(PluginHost host, int revision, int attempt) {
+        if (attempt < 40) later.run(() -> {
+            synchronized (this) {
+                if (alive && revision == saverRevision) ask(host, revision, attempt + 1);
+            }
+        }, 1_000);
     }
 
 
@@ -293,7 +333,7 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
     private void refresh() {
         if (!alive || host == null) return;
         // A Clock cleared of its widgets at night, or Now Playing, shows no cards either; Show preview still does.
-        boolean wanted = (saverActive && !cleared && !held || previewing) && !settings.followed.isEmpty();
+        boolean wanted = (Boolean.TRUE.equals(saverActive) && !cleared && !awaitingAlarm && !alarmActive && !held || previewing) && !settings.followed.isEmpty();
         follow(wanted ? settings.entities : Collections.<String>emptySet());
         if (wanted) {
             lookUp();
@@ -462,6 +502,8 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
             host.status(String.join(" ", problems), true);
         } else if (settings.followed.isEmpty()) {
             host.status("Every activity is turned off.", false);
+        } else if (awaitingAlarm && Boolean.TRUE.equals(saverActive) && !previewing) {
+            host.status("Waiting for Kiosk Satellite to report its alarm state.", false);
         } else {
             int n = settings.followed.size();
             int showing = board.cards.size();

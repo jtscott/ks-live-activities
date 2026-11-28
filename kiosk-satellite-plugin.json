@@ -3,7 +3,7 @@
   "apiVersion": 1,
   "id": "live-activities",
   "name": "Live Activities",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "minAppVersion": "2026.11.12",
   "minAndroidSdk": 26,
   "entryClass": "liveactivities.ks.LiveActivitiesPlugin",
@@ -489,7 +489,7 @@
       "max": 6,
       "step": 1,
       "group": "Layout",
-      "description": "The most cards shown at once, in list order. A +N more button counts the rest, and the cards the screen has no room for. Tap it to scroll through every card. Taps on the cards go to the cards; tap elsewhere to wake the kiosk."
+      "description": "The most cards shown at once, in list order. A +N more button counts the rest, and the cards the screen has no room for. Tap it to scroll through every card. Taps outside the cards follow the kiosk's screensaver dismissal settings."
     },
     {
       "key": "position",

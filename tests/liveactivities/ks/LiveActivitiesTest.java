@@ -29,6 +29,8 @@ public final class LiveActivitiesTest {
         OverlayFactory factory;
         CommandCallback saverRead, appearanceRead;
         /** Plays KS 2026.10.39 and older, which ignore minAppVersion and refuse an event they do not know. */
+        CommandCallback alarmRead;
+        boolean alarmSupported, alarmBusy;
         boolean older;
         /** Turns the screensaver read away the way KS does over its request limit. */
         boolean saverBusy;
@@ -40,6 +42,12 @@ public final class LiveActivitiesTest {
         final List<String> results = new ArrayList<>();
 
         public void executeCommand(String command, Map<String, Object> arguments, CommandCallback callback) {
+            if (command.equals("getAlarmState")) {
+                assert subscriptions.contains("alarm.state");
+                if (alarmBusy) throw new IllegalStateException("too_many_pending");
+                alarmRead = callback;
+                return;
+            }
             if (command.equals("getScreensaverAppearance")) {
                 assert !older && subscriptions.contains("screensaver.appearance") : "subscribe first, then read";
                 appearanceRead = callback;
@@ -50,6 +58,7 @@ public final class LiveActivitiesTest {
             saverRead = callback;
         }
         public void subscribe(String event) {
+            if (event.equals("alarm.state") && !alarmSupported) throw new IllegalArgumentException("Unknown event");
             if (older && event.equals("screensaver.appearance")) throw new IllegalArgumentException("Unknown event: " + event);
             if (event.startsWith("ha.entity.")) {
                 if (subscribeRefused) throw new IllegalStateException("too_many_requests");
@@ -176,6 +185,7 @@ public final class LiveActivitiesTest {
     }
 
     public static void main(String[] args) {
+        kioskAlarms();
         Locale.setDefault(Locale.US);
         settingsAndPositioning();
         values();
@@ -1397,7 +1407,9 @@ public final class LiveActivitiesTest {
         Map<String, Object> gone = map("view", null, "night", false, "widgetsHidden", false, "nowPlaying", false);
         Host host = new Host();
         LiveActivitiesPlugin plugin = new LiveActivitiesPlugin();
+        host.alarmSupported = true;
         plugin.start(host, map("activities", rows(washer)));
+        host.alarmRead.onResult(true, map("phase", "idle"), null);
         host.appearanceRead.onResult(true, dark, null);
         host.saverRead.onResult(true, true, null);
         assert host.log.get(host.log.size() - 1).equals("show") && board(plugin).style.night;
@@ -1424,16 +1436,85 @@ public final class LiveActivitiesTest {
 
         // An alarm showing on the screensaver hides them, and they come back once KS says it still runs.
         Map<String, Object> clock = map("view", "clock", "night", false, "widgetsHidden", false, "nowPlaying", false);
-        Map<String, Object> alarm = new HashMap<>(clock);
-        alarm.put("alarm", true);
         plugin.onEvent("ks.screensaver.appearance", clock);
         assert host.log.get(host.log.size() - 1).equals("show") : "a view arriving is no reason to wait";
-        plugin.onEvent("ks.screensaver.appearance", alarm);
+        plugin.onEvent("ks.alarm.state", map("phase", "ringing"));
         assert host.log.get(host.log.size() - 1).equals("hide") && host.entities().isEmpty();
-        plugin.onEvent("ks.screensaver.appearance", clock);
+        plugin.onEvent("ks.alarm.state", map("phase", "idle"));
         assert host.log.get(host.log.size() - 1).equals("hide");
         host.saverRead.onResult(true, true, null);
         assert host.log.get(host.log.size() - 1).equals("show") && host.entities().contains("sensor.washer_current_status");
         plugin.stop();
     }
+    static void kioskAlarms() {
+        Host host = new Host();
+        host.alarmSupported = true;
+        LiveActivitiesPlugin plugin = new LiveActivitiesPlugin();
+        List<Runnable> retries = new ArrayList<>();
+        plugin.later = (task, millis) -> retries.add(task);
+        plugin.start(host, map("activities", rows(activity("Appliance", "sensor.washer"))));
+        host.saverRead.onResult(false, null, "timeout");
+        assert retries.size() == 1;
+        retries.remove(0).run();
+        host.saverRead.onResult(true, true, null);
+        assert host.log.isEmpty() : "keep an already ringing alarm clear before its snapshot arrives";
+        assert host.status.equals("Waiting for Kiosk Satellite to report its alarm state.");
+        host.alarmRead.onResult(true, map("phase", "ringing"), null);
+        assert host.log.isEmpty() : "a ringing startup snapshot suppresses normal cards";
+        plugin.execute("preview", Collections.emptyMap());
+        assert host.log.contains("show");
+        plugin.execute("endPreview", Collections.emptyMap());
+        assert host.log.get(host.log.size() - 1).equals("hide");
+        plugin.onEvent("ks.alarm.state", map("phase", "snoozed"));
+        PluginHost.CommandCallback snooze = host.saverRead;
+        plugin.onEvent("ks.alarm.state", map("phase", "sunrise"));
+        snooze.onResult(true, true, null);
+        int hidden = host.log.size();
+        plugin.onEvent("ks.alarm.state", map("phase", "ringing"));
+        plugin.onEvent("ks.screensaver.appearance", map("view", "clock"));
+        assert host.log.size() == hidden && host.log.get(hidden - 1).equals("hide");
+        plugin.onEvent("ks.screensaver.appearance", map("view", "clock", "nowPlaying", true));
+        plugin.onEvent("ks.alarm.state", map("phase", "idle"));
+        assert host.log.size() == hidden && host.saverRead == snooze : "player still owns the screen";
+        plugin.onEvent("ks.screensaver.appearance", map("view", "clock"));
+        host.saverRead.onResult(false, null, "timeout");
+        assert host.log.size() == hidden && retries.size() == 1;
+        retries.remove(0).run();
+        host.saverRead.onResult(true, true, null);
+        assert host.log.get(host.log.size() - 1).equals("show");
+        plugin.stop();
+
+        Host late = new Host();
+        late.alarmSupported = true;
+        late.alarmBusy = true;
+        LiveActivitiesPlugin racing = new LiveActivitiesPlugin();
+        racing.later = (task, millis) -> retries.add(task);
+        racing.start(late, map("activities", rows(activity("Appliance", "sensor.washer"))));
+        assert retries.size() == 1 && late.alarmRead == null;
+        late.alarmBusy = false;
+        retries.remove(0).run();
+        late.alarmRead.onResult(false, null, "timeout");
+        assert retries.size() == 1;
+        retries.remove(0).run();
+        racing.onEvent("ks.alarm.state", map("phase", "sunrise"));
+        late.alarmRead.onResult(true, map("phase", "idle"), null);
+        racing.onEvent("ks.screensaver.state", map("active", true));
+        assert late.log.isEmpty() && retries.isEmpty() : "the older snapshot cannot clear sunrise";
+        racing.stop();
+
+        // The alarm ends before the startup screensaver snapshot returns.
+        Host releasing = new Host();
+        releasing.alarmSupported = true;
+        LiveActivitiesPlugin release = new LiveActivitiesPlugin();
+        release.start(releasing, map("activities", rows(activity("Appliance", "sensor.washer"))));
+        PluginHost.CommandCallback startup = releasing.saverRead;
+        releasing.alarmRead.onResult(true, map("phase", "ringing"), null);
+        release.onEvent("ks.alarm.state", map("phase", "idle"));
+        assert releasing.saverRead != startup : "a fresh read must confirm the alarm's screensaver is still running";
+        startup.onResult(true, true, null);
+        releasing.saverRead.onResult(true, false, null);
+        assert releasing.log.isEmpty() : "the startup snapshot cannot restore the card on the dashboard";
+        release.stop();
+    }
+
 }

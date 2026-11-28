@@ -42,7 +42,9 @@ Then enable it, open its settings and add an activity under **Activities**. [Exa
 | Whether Now Playing is on screen (`nowPlaying` in `screensaver.appearance`) | 2026.11.10 |
 | Taps on the cards that leave the screensaver up; before, a tap on a card or its buttons dismissed the screensaver and the cards with it | 2026.11.12 |
 
-The manifest says so in `minAppVersion`, so Kiosk Satellite 2026.10.40 and later refuse to install or update the plugin on an older release and name both versions; 2026.10.39 and older ignore the field. X, Y, Empty at and Full at are typed number fields from 2026.10.35 and sliders before. Material Design Icons with a number in their name, such as `mdi:battery-80`, draw from 2026.10.35. Kiosk Satellite must have its Home Assistant URL and token set.
+The minimum is 2026.11.12. Automatic hiding during sunrise and ringing is available on 2026.11.30 and later.
+
+The manifest sets `minAppVersion`, so Kiosk Satellite 2026.10.40 and later refuse to install or update the plugin on an older release and name both versions; 2026.10.39 and older ignore the field. X, Y, Empty at and Full at are typed number fields from 2026.10.35 and sliders before. Material Design Icons with a number in their name, such as `mdi:battery-80`, draw from 2026.10.35. Kiosk Satellite must have its Home Assistant URL and token set.
 
 ## Tested devices
 
@@ -62,7 +64,7 @@ adb shell 'getprop ro.product.device; getprop ro.build.version.release; getprop 
 - **Changing settings touches Home Assistant only when the entities change.** A new title, icon, layout, heading, color, position or size redraws the cards. The one exception is the Integration heading, which reads each card entity's integration once and keeps it. Adding or removing an entity subscribes or unsubscribes just that one. Each change restarts Kiosk Satellite's shared entity connection, so the plugin makes them in one batch.
 - **16 entities in all.** Kiosk Satellite follows at most 16 entities for one plugin. Activities count in list order, and one that would pass 16 is left out whole and named in the plugin's status.
 - **One overlay, updated in place.** The cards are one native overlay drawn with `onTop(true)`, so they sit over the screensaver. Kiosk Satellite builds an overlay's view slowly on low-power panels, so the cards change inside it instead of replacing it. While a finger is on the cards, updates wait and are drawn when it lifts, so a value changing mid-tap never cancels the tap. Back leaves the overlay alone.
-- **Taps.** The cards take taps, for their buttons and the `+N more` button, so a tap on a card does not wake the kiosk. Tap anywhere else to wake it. Unlike Screensaver Agenda's card, this overlay always takes touches: a short screen can leave out cards at any time, and `+N more` must then work.
+- **Taps.** Tap a card button to use it or **+N more** to see additional cards. Taps outside the stack follow KS’s screensaver dismissal settings. With **Only chosen people dismiss it** enabled, an outside tap leaves the screensaver up.
 
 ### What a card shows
 
@@ -175,6 +177,8 @@ Optional Action `script.dishwasher_pause` with Action label Pause.
 
 The Live, Reconnecting and Unavailable colors, and the color of error notes, always follow the theme (Live alone takes the night color at night): they carry meaning, so a custom palette cannot make an unavailable card look live.
 
+**Alarms.** On KS 2026.11.30 or later, the cards hide during the kiosk alarm’s sunrise and ringing phases. Snooze or Stop lets them return when the screensaver is still active, unless KS reports hidden widgets, a blank screen or Now Playing. If the first alarm read fails, the plugin reports that it is waiting and retries until KS supplies a phase. **Show preview** overrides this. On earlier KS versions, keep cards clear of the alarm controls.
+
 **At night** the cards follow the Clock screensaver. While it shows its Night colors, every card takes them in place of Theme or Custom colors: the night text color for titles, values, icons, buttons, the Live label and the progress bar, softened for secondary text, outlines and the controls, on the Flip style's card color or the night background. Background opacity and Buttons stay as set. The day colors come back when night ends. If the Clock's **Hide widgets and At a Glance** clears its face at night, or the screen is blanked (Night mode's black screen-off, or the screen-off timer), the cards hide too and stop following their entities until the widgets or the screen come back; **Show preview** still shows them. Status dots, the Reconnecting and Unavailable labels and error notes keep their meaning colors.
 
 **During Now Playing** the cards hide while the player is on screen over the screensaver, whether it fills the screen or shares it with the screensaver, and paused or not, so they never cover its controls. They stop following their entities until the player leaves; music playing with no player on screen does not hide them. **Show preview** still shows them.
@@ -194,11 +198,11 @@ Positions match [Screensaver Agenda](https://github.com/jtscott/ks-screensaver-a
 
 ## Fleet behavior
 
-The plugin's settings travel with Kiosk Satellite's own plugin and settings sync. Each kiosk then reads Home Assistant on its own and draws its own cards. There is no kiosk-to-kiosk traffic, leader or shared state. An activity's identity is its type and entity (numbered if repeated), so every kiosk derives the same one from the same settings without writing anything back. Visibility follows Home Assistant only: there is no dismissing, acknowledging or history on a kiosk.
+The plugin's settings travel with Kiosk Satellite's own plugin and settings sync. Each kiosk then reads Home Assistant on its own and draws its own cards. There is no kiosk-to-kiosk traffic, leader or shared state. An activity's identity is its type and entity (numbered if repeated), so every kiosk derives the same one from the same settings without writing anything back. Home Assistant supplies each activity’s visibility condition. Each kiosk also follows its own screensaver and alarm state.
 
 ## Data and privacy
 
-The plugin talks only to your Home Assistant, through Kiosk Satellite's existing connection and account. It subscribes to the entities its activities read while the cards can show. It calls `get_config` once per showing for a thermostat without its own step, and a service only when someone presses a card's button. With the Integration heading it reads the card entities' registry entries (`config/entity_registry/get_entries`) and each of their integrations' manifests (`manifest/get`) once, one call at a time, for their names. It makes no network connections of its own, stores nothing outside Kiosk Satellite's plugin settings and logs no entity data.
+The plugin reads the alarm phase locally from KS. It uses the existing KS connection and account for Home Assistant. It subscribes to the entities its activities read while the cards can show. It calls `get_config` once per showing for a thermostat without its own step, and a service only when someone presses a card's button. With the Integration heading it reads the card entities' registry entries (`config/entity_registry/get_entries`) and each of their integrations' manifests (`manifest/get`) once, one call at a time, for their names. It makes no network connections of its own, stores nothing outside Kiosk Satellite's plugin settings and logs no entity data.
 
 ## Known limitations
 
@@ -210,7 +214,7 @@ The plugin talks only to your Home Assistant, through Kiosk Satellite's existing
 - A finish time in the past shows as a time of day or a date, not as an elapsed time.
 - The expanded list starts closed again whenever Kiosk Satellite rebuilds the view, such as after a theme or Scale UI change.
 - A tap on a card outside its buttons does nothing; it does not wake the kiosk.
-- An alarm ringing on the Clock screensaver draws its Snooze and Stop buttons under the cards, because Kiosk Satellite does not tell plugins about it yet. The plugin hides for an `alarm` field in `screensaver.appearance`, which a proposed Kiosk Satellite change adds (Screensaver Agenda's `upstream/`).
+- KS does not report when the Clock or Weather Mood face shows **Skip** before an alarm. Position the stack clear of that button if you use it. The Black screensaver’s **Hide all extras** setting is also unavailable to plugins on KS 2026.11.36.
 - Text is English.
 
 ## Credits
@@ -230,9 +234,15 @@ python3 tools/build.py --android-platform 35
 
 For testing a local build, install `dist/live-activities-<version>.zip` with **Plugin Manager > Developer Tools > Install from ZIP**, on the kiosk or in the remote admin. Then enable it.
 
+### Checks on a device for 0.3.2
+
+- With preview off on KS 2026.11.30 or later, enable the plugin while a test alarm is already ringing. The alarm controls should remain visible and tappable. Snooze, let it ring again and stop it. Check that the cards return only when the screensaver is still active and otherwise allows them. Repeat with sunrise enabled and with the Clock’s night widgets hidden.
+- During a test alarm, start and end **Show preview**. Only the explicit preview should put cards over the alarm.
+- Compare an outside tap with **Only chosen people dismiss it** off and on (KS 2026.11.32+). With the lock on and no chosen person present, an outside tap must leave the screensaver up. Try **+N more** separately and record whether the stack expands without dismissing the screensaver.
+
 ### Checks on a device for 0.3.0
 
-- Over a running screensaver, tap a card, one of its buttons, `+N more` and **Show fewer**. Each must act and leave the screensaver up; a tap off the cards must still dismiss it.
+- Over a running screensaver, tap a card, one of its buttons, `+N more` and **Show fewer**. Each must act and leave the screensaver up; a tap off the cards follows the kiosk’s dismissal settings.
 - With a Clock screensaver running, start music so Now Playing takes over, full screen and, with **Show alongside screensaver** on, shared. The cards must hide in both. Pause the music: they stay hidden while the paused player stays on screen, and come back over the Clock when KS puts the player away. Closing the player with its own button ends the screensaver instead, and the cards must not appear on the way out.
 - At night with the Clock's widgets showing, dismiss the screensaver: the cards must go without turning to day colors first.
 - Turn on **Launch Now Playing when music starts playing**, let the screensaver open for the music, then stop playback. KS closes the player and ends the session: the cards must not appear on the way back to the dashboard.
