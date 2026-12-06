@@ -79,6 +79,20 @@ public interface PluginHost {
     default Map<String, Object> shizukuState() { throw new UnsupportedOperationException("Shizuku is unavailable"); }
     /** SDK 1, shizuku. Run an absolute executable with separate arguments after the user grants KS access. */
     default void executeShizuku(String[] command, int timeoutMs, CommandCallback callback) { throw new UnsupportedOperationException("Shizuku is unavailable"); }
+    /** SDK 1, device.owner. Whether KS is the device owner, as {owner: boolean}. Older KS releases throw. */
+    default Map<String, Object> deviceOwnerState() { throw new UnsupportedOperationException("Device owner access is unavailable"); }
+    /**
+     * SDK 1, device.owner. An Android setting's current value, or null when it is unset. namespace is "global",
+     * "secure" or "system". Android may refuse to show some keys and throws SecurityException for them.
+     */
+    default String readDeviceSetting(String namespace, String key) { throw new UnsupportedOperationException("Device owner access is unavailable"); }
+    /**
+     * SDK 1, device.owner. Change an Android setting through KS's device owner admin, with DevicePolicyManager's
+     * setGlobalSetting, setSecureSetting or setSystemSetting (Android 9 and later). Android decides which keys a
+     * device owner may change and throws SecurityException for the rest. Throws IllegalStateException when KS is
+     * not the device owner. Each change is written to the plugin's log.
+     */
+    default void writeDeviceSetting(String namespace, String key, String value) { throw new UnsupportedOperationException("Device owner access is unavailable"); }
     /** SDK 1, screensaver. Register self-contained HTML as a stock screensaver mode. Does not activate it. */
     default void publishScreensaver(String key, String title, String html) { throw new UnsupportedOperationException("Screensavers are unavailable"); }
     /** SDK 1, screensaver. Register an HTML path relative to assets/ with scalar JSON data. Assets load on demand. */
@@ -147,6 +161,13 @@ public interface PluginHost {
     default String assetPath(String name) { throw new UnsupportedOperationException("Plugin assets are unavailable"); }
     /** SDK 1. Open a verified file under the package's assets folder for reading. The caller closes the stream. */
     default java.io.InputStream openAsset(String name) throws java.io.IOException { throw new UnsupportedOperationException("Plugin assets are unavailable"); }
+    /**
+     * SDK 1. Absolute path to a directory of the plugin's own for files it downloads or creates, such as sound packs.
+     * It is created on the first call and survives restarts and updates. KS does not check or sync these files and
+     * settings exports leave them out. The user can clear them on the plugin subpage, which stops the plugin and
+     * starts it again without them. Uninstalling deletes them. Older Kiosk Satellite releases throw.
+     */
+    default String dataDirectory() { throw new UnsupportedOperationException("Plugin storage is unavailable"); }
     /** SDK 1. Display a runtime status in the plugin subpage. */
     default void status(String message, boolean error) { throw new UnsupportedOperationException("SDK 1 required"); }
     /** SDK 1. Persist settings changed by plugin actions or Home Assistant. */
