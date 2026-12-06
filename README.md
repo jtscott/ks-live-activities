@@ -27,6 +27,12 @@ Or search for `Live Activities` in **Settings > Plugin Manager > Browse plugins*
 
 Then enable it, open its settings and add an activity under **Activities**. [Examples](#examples) has complete setups for a washer, a vacuum, a thermostat and more.
 
+## Support
+
+If this plugin is useful to you, you can support its development here:
+
+[![Donate with PayPal](https://img.shields.io/badge/Donate-PayPal-00457C?logo=paypal&logoColor=white)](https://www.paypal.com/donate/?hosted_button_id=N34GTJYSF8WDW)
+
 ## Requirements
 
 **Kiosk Satellite 2026.11.12 or later.** Version 0.2.1 is the last that works with Kiosk Satellite before 2026.11.12. The plugin uses:
