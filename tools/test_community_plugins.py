@@ -179,6 +179,50 @@ class PackageTest(unittest.TestCase):
             cp.validate_package(broken.getvalue(), manifest())
 
 
+    def dex_jar(self, entries, declared=None):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+            for name, body in entries.items():
+                archive.writestr(name, body)
+        data = bytearray(buffer.getvalue())
+        if declared is not None:
+            # Forge every entry's uncompressed size, in its local header and in the central directory.
+            for signature, offset in ((b'PK\x03\x04', 22), (b'PK\x01\x02', 24)):
+                at = data.find(signature)
+                while at >= 0:
+                    struct.pack_into('<I', data, at + offset, declared)
+                    at = data.find(signature, at + 4)
+        return bytes(data)
+
+    def refused_within(self, data, message, limit):
+        tracemalloc.start()
+        try:
+            with self.assertRaisesRegex(ValueError, message):
+                cp._validate_dex(data)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, limit)
+
+    def test_a_dex_bomb_is_refused_before_it_expands(self):
+        bomb = self.dex_jar({'classes.dex': b'dex\n' + b'\0' * (16 * 1024 * 1024)})
+        self.assertLess(len(bomb), 64 * 1024)
+        self.refused_within(bomb, '4 MB', 1024 * 1024)
+
+    def test_a_dex_bomb_with_a_forged_size_is_refused_with_a_bounded_read(self):
+        bomb = self.dex_jar({'classes.dex': b'dex\n' + b'\0' * (16 * 1024 * 1024)}, declared=8)
+        self.refused_within(bomb, 'not a valid JAR', cp.MAX_PACKAGE_BYTES + 1024 * 1024)
+
+    def test_dex_files_count_toward_4_mb_together(self):
+        half = b'dex\n' + b'\0' * (cp.MAX_PACKAGE_BYTES // 2)
+        with self.assertRaisesRegex(ValueError, '4 MB'):
+            cp._validate_dex(self.dex_jar({'classes.dex': half, 'classes2.dex': half}))
+
+    def test_dex_files_of_exactly_4_mb_pass(self):
+        half = b'dex\n' + b'\0' * (cp.MAX_PACKAGE_BYTES // 2 - 4)
+        cp._validate_dex(self.dex_jar({'classes.dex': half, 'classes2.dex': half}))
+
+
 class IconTest(unittest.TestCase):
     def test_the_icon_is_a_256_png_in_the_package(self):
         data = manifest(icon='icon.png')
@@ -298,21 +342,6 @@ class IndexTest(unittest.TestCase):
         github = FakeGitHub()
         cp.build_index(github, self.entries, previous=first)
         self.assertFalse(any(url.endswith('.zip') for url in github.downloaded))
-
-    def test_a_dex_bomb_is_refused_before_it_expands(self):
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr('classes.dex', b'dex\n' + b'\0' * (16 * 1024 * 1024))
-        bomb = buffer.getvalue()
-        self.assertLess(len(bomb), 64 * 1024)
-        tracemalloc.start()
-        try:
-            with self.assertRaisesRegex(ValueError, '4 MB'):
-                cp._validate_dex(bomb)
-            peak = tracemalloc.get_traced_memory()[1]
-        finally:
-            tracemalloc.stop()
-        self.assertLess(peak, 1024 * 1024)
 
     def test_an_empty_release_list_is_asked_again(self):
         github = FakeGitHub()

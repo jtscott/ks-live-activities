@@ -25,6 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -326,8 +327,11 @@ def _validate_dex(jar):
             # Declared size first, and a bounded read, so a small JAR cannot expand into memory before the check.
             if expanded + entry.file_size > MAX_PACKAGE_BYTES:
                 raise ValueError('Expanded DEX exceeds 4 MB')
-            with archive.open(entry) as stream:
-                body = stream.read(MAX_PACKAGE_BYTES - expanded + 1)
+            try:
+                with archive.open(entry) as stream:
+                    body = stream.read(MAX_PACKAGE_BYTES - expanded + 1)
+            except (zipfile.BadZipFile, zlib.error, EOFError) as error:  # A forged size or broken data.
+                raise ValueError('plugin.jar is not a valid JAR file') from error
             if not body:
                 raise ValueError('Empty DEX file')
             if body[:4] != b'dex\n':
