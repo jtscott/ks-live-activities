@@ -178,6 +178,8 @@ final class Settings {
     /** Setup mistakes for the plugin's status, such as a vacuum card on a sensor. */
     final List<String> problems;
     final int maxCards;
+    /** Also show the cards whose Show condition holds over the dashboard, while the screensaver is off. */
+    final boolean dashboard;
     final String anchor;
     /** Position "Custom": the stack's exact place, x and y dp from the top left of the kiosk area. */
     final boolean custom;
@@ -226,6 +228,7 @@ final class Settings {
         entities = Collections.unmodifiableSet(used);
         problems = Collections.unmodifiableList(issues);
         maxCards = number(values.get("maxCards"), 3, 1, 6);
+        dashboard = Boolean.TRUE.equals(values.get("dashboard"));
         anchor = anchor(values.get("position"));
         custom = "Custom".equals(values.get("position"));
         x = number(values.get("x"), 24, 0, 4096);
@@ -285,9 +288,14 @@ final class Settings {
 
     /** The overlay spec, as Screensaver Agenda builds it. */
     OverlaySpec spec() {
-        // Over the screensaver like the voice overlay, and Back leaves it alone. It takes touches, unlike Agenda's
-        // card: its buttons and "+N more" must work, and a stack that a short screen cuts down can always need one.
-        OverlaySpec spec = OverlaySpec.at(anchor).onTop(true).touchable(true).closeOnBack(false);
+        return spec(true);
+    }
+
+    /** onTop: over the screensaver and KS's pages, like the voice overlay; otherwise in the dashboard's plane, under them. */
+    OverlaySpec spec(boolean onTop) {
+        // Back leaves it alone. It takes touches, unlike Agenda's card: its buttons and "+N more" must work, and a
+        // stack that a short screen cuts down can always need one.
+        OverlaySpec spec = OverlaySpec.at(anchor).onTop(onTop).touchable(true).closeOnBack(false);
         // From the top left with no inset, the offset is the stack's position.
         if (custom) return spec.offset(x, y);
         return spec.inset(Math.round(24 * scale / 100f));
@@ -295,7 +303,8 @@ final class Settings {
 
     /** What makes one spec differ from another, so hidden X and Y never replace the overlay. */
     static String key(OverlaySpec spec) {
-        return spec.anchor() + " " + spec.insetLeft() + " " + spec.offsetX() + "," + spec.offsetY() + " " + spec.touchable();
+        return spec.anchor() + " " + spec.insetLeft() + " " + spec.offsetX() + "," + spec.offsetY() + " " + spec.touchable() + " "
+            + spec.onTop();
     }
 
     /** How the cards line up within the stack: "left", "center" or "right", from the anchor. Custom lines up left. */

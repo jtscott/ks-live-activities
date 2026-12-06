@@ -61,9 +61,19 @@ final class ActivityOverlay implements OverlayFactory {
 
     /** Any thread. The newest board wins, drawn on the main thread. */
     void show(Cards.Board next) {
-        board = next;
-        Stack current = view;
-        if (current != null) current.post(current::render);
+        show(next, true);
+    }
+
+    /** draw false only keeps the board, for a view about to be hidden; a new view draws it when created. */
+    void show(Cards.Board next, boolean draw) {
+        Stack current;
+        // With create's handoff: a new view never starts from a board older than the newest.
+        synchronized (this) {
+            board = next;
+            current = view;
+            if (draw && current != null) current.target = next;
+        }
+        if (draw && current != null) current.post(current::render);
     }
 
     Cards.Board board() {
@@ -72,7 +82,12 @@ final class ActivityOverlay implements OverlayFactory {
 
     @Override public View create(Context context, KsTheme theme) {
         Root root = new Root(context, theme);
-        view = root.stack;
+        // A board that came while the view was being built was posted to the old one: draw the newest now.
+        synchronized (this) {
+            root.stack.target = board;
+            view = root.stack;
+        }
+        root.stack.render();
         return root;
     }
 
@@ -85,7 +100,9 @@ final class ActivityOverlay implements OverlayFactory {
         Stack stack = ((Root) view).stack;
         stack.halt();
         // A replacement may be built already, so only the view that went is forgotten.
-        if (this.view == stack) this.view = null;
+        synchronized (this) {
+            if (this.view == stack) this.view = null;
+        }
     }
 
     /**
@@ -198,6 +215,13 @@ final class ActivityOverlay implements OverlayFactory {
         private TextView more;
         /** Every card shows and the root scrolls. A new view, such as after a theme change, starts collapsed. */
         private boolean expanded;
+        /** The board this view draws: a view on its way out keeps its own, never the next view's. */
+        volatile Cards.Board target = Cards.Board.EMPTY;
+        /**
+         * How many cards the last collapsed fit had room for, so the list closes only once the rest fit. shortcut: counted
+         * from the cards then shown, so shorter cards that remain can keep it open; measure them if that shows up on devices.
+         */
+        private int room = Integer.MAX_VALUE;
         private boolean running;
         final Gate gate = new Gate();
         private final Runnable tick = this::render;
@@ -206,7 +230,6 @@ final class ActivityOverlay implements OverlayFactory {
             super(context);
             this.theme = theme;
             setOrientation(VERTICAL);
-            render();
         }
 
         void restyle(KsTheme next) {
@@ -248,6 +271,12 @@ final class ActivityOverlay implements OverlayFactory {
         void render() {
             if (!gate.ask()) return;
             try {
+                // Cards leaving until all fit the Maximum close the list, as a long-lived dashboard overlay is never rebuilt.
+                Cards.Board board = target;
+                if (expanded && board.cards.size() < drawn.cards.size() && board.overflow() == 0 && board.cards.size() <= room) {
+                    expanded = false;
+                    if (getParent() instanceof ScrollView) ((ScrollView) getParent()).scrollTo(0, 0);
+                }
                 drawn = board;
                 k = drawn.scale / 100f;
                 removeAllViews();
@@ -301,6 +330,8 @@ final class ActivityOverlay implements OverlayFactory {
                 }
                 more.measure(widthSpec, free);
                 int fits = Cards.fit(heights, dp(GAP_DP), more.getMeasuredHeight(), available, cards.size() - limit);
+                // Without "+N more", which goes once the list closes.
+                room = Cards.fit(heights, dp(GAP_DP), 0, available, 0);
                 for (int i = 0; i < cards.size(); i++) shown(cards.get(i), i < fits);
                 int hidden = cards.size() - fits;
                 String text = "+" + hidden + " more";

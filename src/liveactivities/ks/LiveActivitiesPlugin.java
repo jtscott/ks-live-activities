@@ -6,6 +6,7 @@ import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -61,6 +62,10 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
     /** Home Assistant's temperature unit, for climate entities without their own step. Asked once per showing. */
     private String temperatureUnit;
     private boolean unitAsked;
+    /** The delays a refresh is queued for, one per delay, so a slow retry never holds back a quick one. */
+    private final Set<Long> refreshQueued = new HashSet<>();
+    /** Lookups Home Assistant could not answer are asked again later; one wait at a time. */
+    private boolean lookupsQueued;
     private String subscribeError;
     /** Per card entity, its integration's domain; "" where Home Assistant could not say. For the Integration heading. */
     private final Map<String, String> platforms = new HashMap<>();
@@ -75,7 +80,18 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
     /** Null for the device's clock and current zone. Tests fix the time and the zone. */
     Clock clock;
     /** Runs a task later on the main thread. The tests run it by hand. */
-    Later later = (task, millis) -> new Handler(Looper.getMainLooper()).postDelayed(task, millis);
+    /** The main thread's, for the tasks below; stop drops what is still queued. */
+    private Handler handler;
+    Later later = (task, millis) -> {
+        if (handler == null) handler = new Handler(Looper.getMainLooper());
+        handler.postDelayed(() -> {
+            try {
+                task.run();
+            } catch (RuntimeException sessionEnded) {
+                // On the main thread, outside KS's guard: a host revoked just before stop must not end the app.
+            }
+        }, millis);
+    };
 
     interface Later {
         void run(Runnable task, long millis);
@@ -164,6 +180,7 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         // KS revokes the host, its subscriptions and the overlay before calling stop.
         alive = false;
         host = null;
+        if (handler != null) handler.removeCallbacksAndMessages(null);
     }
 
     /**
@@ -172,7 +189,8 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
      */
     synchronized void press(String key, String actionId, String target) {
         Cards.Pending waiting = pending.get(key);
-        if (!alive || host == null || (waiting != null && !waiting.done)) return;
+        // A tap Android queued before the cards hid, such as for an alarm, must not reach the device.
+        if (!alive || host == null || !shown || (waiting != null && !waiting.done)) return;
         Settings.Activity activity = settings.followed(key);
         Cards.Card card = activity == null ? null : card(activity, ZonedDateTime.now(clock()));
         Cards.Action action = card == null ? null : card.action(actionId);
@@ -265,7 +283,8 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
     /**
      * Reads the screensaver state at startup or before restoring cards. KS refuses while the plugin's own requests fill its
      * budget. Each of those answers or times out within 30 seconds (Home Assistant calls; KS commands within 10) and
-     * frees its slot once its callback has run, so retries a second apart get through. After 40 the cards wait for KS's next screensaver event.
+     * frees its slot once its callback has run, so retries a second apart get through. After 40 it keeps asking every 30
+     * seconds: a kiosk that never runs a screensaver sends no event to wait for.
      */
     private void ask(final PluginHost host, final int revision, final int attempt) {
         try {
@@ -288,11 +307,11 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
     }
 
     private void retrySaver(PluginHost host, int revision, int attempt) {
-        if (attempt < 40) later.run(() -> {
+        later.run(() -> {
             synchronized (this) {
                 if (alive && revision == saverRevision) ask(host, revision, attempt + 1);
             }
-        }, 1_000);
+        }, attempt < 40 ? 1_000 : 30_000);
     }
 
 
@@ -333,9 +352,15 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
     private void refresh() {
         if (!alive || host == null) return;
         // A Clock cleared of its widgets at night, or Now Playing, shows no cards either; Show preview still does.
-        boolean wanted = (Boolean.TRUE.equals(saverActive) && !cleared && !awaitingAlarm && !alarmActive && !held || previewing) && !settings.followed.isEmpty();
-        follow(wanted ? settings.entities : Collections.<String>emptySet());
-        if (wanted) {
+        boolean overSaver = Boolean.TRUE.equals(saverActive) && !cleared && !awaitingAlarm && !alarmActive && !held;
+        // Show over the dashboard (issue #2): while the screensaver is off, only cards whose Show condition holds.
+        boolean overDashboard = settings.dashboard && Boolean.FALSE.equals(saverActive) && !previewing && !awaitingAlarm
+            && !alarmActive;
+        // With the setting on, the entities stay followed while the screensaver hides the cards too, so leaving it never
+        // drops and resubscribes them (each change restarts KS's entity connection) or forgets what they said.
+        boolean following = (overSaver || settings.dashboard || previewing) && !settings.followed.isEmpty();
+        follow(following ? settings.entities : Collections.<String>emptySet());
+        if (following) {
             lookUp();
         } else {
             // What Home Assistant could not answer is asked again at the next showing.
@@ -344,16 +369,29 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
             integrations.values().removeIf(String::isEmpty);
         }
         Cards.Board board = board();
+        // Over the dashboard nothing is drawn, or takes touches, while no card shows.
+        boolean wanted = following && (overSaver || previewing || overDashboard && !board.cards.isEmpty());
+        OverlaySpec spec = settings.spec(!overDashboard);
+        String key = Settings.key(spec);
         if (!board.equals(posted)) {
-            overlay.show(board);
+            // A view about to be hidden or replaced is not redrawn first, such as in day colors as a night Clock goes.
+            overlay.show(board, wanted && shown && key.equals(shownSpec));
             posted = board;
         }
         try {
             if (wanted) {
-                OverlaySpec spec = settings.spec();
-                String key = Settings.key(spec);
+                // Under KS's pages and menu on the dashboard; over everything with the screensaver or the preview.
                 if (!shown || !key.equals(shownSpec)) {
-                    host.showOverlay(OVERLAY, spec, overlay);
+                    try {
+                        host.showOverlay(OVERLAY, spec, overlay);
+                    } catch (IllegalStateException refused) {
+                        // A refused move to another layer must not leave the old one, such as live buttons over KS's menu.
+                        if (shown) {
+                            host.hideOverlay(OVERLAY);
+                            shown = false;
+                        }
+                        throw refused;
+                    }
                     shown = true;
                     shownSpec = key;
                 }
@@ -362,7 +400,8 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
                 shown = false;
             }
         } catch (IllegalStateException rateLimited) {
-            // Over eight shows a second. The next event or settings change tries again.
+            // Over eight shows a second: try again once the second is over, as nothing else may come to.
+            refreshLater(1_000);
         }
         report(board);
     }
@@ -387,8 +426,9 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
                 host.subscribe(ENTITY_EVENT + id);
                 subscribed.add(id);
             } catch (IllegalStateException | IllegalArgumentException refused) {
-                // Tried again with the next event or settings change.
+                // Tried again with the next event or settings change, or, KS being busy, half a minute on.
                 subscribeError = "Kiosk Satellite did not follow " + id + ": " + refused.getMessage();
+                if (refused instanceof IllegalStateException) refreshLater(30_000);
             }
         }
     }
@@ -402,7 +442,9 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
             Cards.Card card = card(activity, now);
             if (card != null) cards.add(card);
         }
-        return Cards.board(cards, settings, night == null ? settings.style : settings.style.night(night[0], night[1]));
+        // The Clock's night colors are for the screensaver; the dashboard keeps the day ones.
+        boolean dark = night != null && !Boolean.FALSE.equals(saverActive);
+        return Cards.board(cards, settings, dark ? settings.style.night(night[0], night[1]) : settings.style);
     }
 
     private Cards.Card card(Settings.Activity activity, ZonedDateTime now) {
@@ -445,7 +487,7 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
             host.haCall(message, (ok, data, error) -> named(unknown, asked, ok, data));
             lookingUp = true;
         } catch (IllegalStateException busy) {
-            // Tried again with the next refresh.
+            askAgainLater(); // the next refresh may be far off over the dashboard
         }
     }
 
@@ -453,6 +495,7 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         if (!alive) return;
         lookingUp = false;
         Map<?, ?> answer = ok && data instanceof Map ? (Map<?, ?>) data : Collections.emptyMap();
+        if (!ok) askAgainLater();
         if (domain == null) {
             for (String id : entities) {
                 Object entry = answer.get(id);
@@ -472,7 +515,11 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         try {
             host.haCall(Collections.<String, Object>singletonMap("type", "get_config"), (ok, data, error) -> {
                 synchronized (this) {
-                    if (!alive || !ok || !(data instanceof Map)) return;
+                    if (!alive) return;
+                    if (!ok || !(data instanceof Map)) {
+                        askAgainLater();
+                        return;
+                    }
                     Object system = ((Map<?, ?>) data).get("unit_system");
                     Object unit = system instanceof Map ? ((Map<?, ?>) system).get("temperature") : null;
                     if (unit instanceof String) {
@@ -483,7 +530,37 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
             });
         } catch (IllegalStateException busy) {
             unitAsked = false; // the next refresh asks again
+            askAgainLater(); // which over the dashboard may be far off
         }
+    }
+
+    /** One refresh queued at a time, for what KS turned away, since a quiet dashboard may send nothing else. */
+    private void refreshLater(long millis) {
+        if (!refreshQueued.add(millis)) return;
+        later.run(() -> {
+            synchronized (this) {
+                refreshQueued.remove(millis);
+                refresh();
+            }
+        }, millis);
+    }
+
+    /**
+     * Over the dashboard the cards can follow for days, so what Home Assistant could not answer is not left until the
+     * next showing: it is asked again in ten minutes.
+     */
+    private void askAgainLater() {
+        if (lookupsQueued) return;
+        lookupsQueued = true;
+        later.run(() -> {
+            synchronized (this) {
+                lookupsQueued = false;
+                unitAsked = false;
+                platforms.values().removeIf(String::isEmpty);
+                integrations.values().removeIf(String::isEmpty);
+                refresh();
+            }
+        }, 600_000);
     }
 
     /** Looked up on each use, so a time zone change takes effect at once. */
@@ -502,13 +579,21 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
             host.status(String.join(" ", problems), true);
         } else if (settings.followed.isEmpty()) {
             host.status("Every activity is turned off.", false);
-        } else if (awaitingAlarm && Boolean.TRUE.equals(saverActive) && !previewing) {
+        } else if (awaitingAlarm && !previewing && (Boolean.TRUE.equals(saverActive) || settings.dashboard)) {
             host.status("Waiting for Kiosk Satellite to report its alarm state.", false);
         } else {
             int n = settings.followed.size();
             int showing = board.cards.size();
             host.status(n + (n == 1 ? " activity. " : " activities. ")
-                + (shown ? showing + " showing now." : "They show with the screensaver."), false);
+                + (shown ? showing + " showing now."
+                    : settings.dashboard && saverActive == null ? "Waiting for Kiosk Satellite."
+                    : settings.dashboard && Boolean.FALSE.equals(saverActive)
+                        ? (alarmActive ? "Hidden during the alarm." : !board.cards.isEmpty() ? "Waiting to show them."
+                            : !settings.entities.stream().allMatch(id -> heard.containsKey(id) && (heard.get(id).known
+                                || "missing".equals(heard.get(id).status) || "too_large".equals(heard.get(id).status)))
+                                ? "Waiting for Home Assistant."
+                            : "None meets its Show condition now.")
+                    : "They show with the screensaver."), false);
         }
     }
 }

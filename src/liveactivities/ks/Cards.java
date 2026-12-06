@@ -286,7 +286,8 @@ final class Cards {
         for (int count = heights.length; count > 0; count--) {
             int total = 0;
             for (int i = 0; i < count; i++) total += heights[i] + (i > 0 ? gap : 0);
-            if (count < heights.length || hiddenAlready > 0) total += gap + more;
+            // The button and its gap, when there is a button: the list's room is measured without one.
+            if (more > 0 && (count < heights.length || hiddenAlready > 0)) total += gap + more;
             if (total <= available) return count;
         }
         return 0;

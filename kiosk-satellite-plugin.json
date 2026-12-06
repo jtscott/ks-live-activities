@@ -3,7 +3,7 @@
   "apiVersion": 1,
   "id": "live-activities",
   "name": "Live Activities",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "minAppVersion": "2026.11.12",
   "minAndroidSdk": 26,
   "entryClass": "liveactivities.ks.LiveActivitiesPlugin",
@@ -479,6 +479,14 @@
         "equals": "Gradient"
       },
       "description": "The color at the bar's full end."
+    },
+    {
+      "key": "dashboard",
+      "type": "boolean",
+      "title": "Show over the dashboard",
+      "default": false,
+      "group": "Layout",
+      "description": "Also show the cards while the screensaver is off, only those whose Show condition is met. They sit over the dashboard, under Kiosk Satellite's own pages and menu, and nothing is drawn while no card shows. Their entities stay followed while this is on, even when no card shows."
     },
     {
       "key": "maxCards",

@@ -80,7 +80,10 @@ public final class LiveActivitiesTest {
             sent.add(message);
             replies.add(callback);
         }
+        /** Plays KS refusing more than eight shows a second. */
+        boolean showBusy;
         public void showOverlay(String key, OverlaySpec spec, OverlayFactory factory) {
+            if (showBusy) throw new IllegalStateException("too many overlay updates");
             assert key.equals(LiveActivitiesPlugin.OVERLAY) && factory != null;
             this.spec = spec;
             this.factory = factory;
@@ -200,6 +203,7 @@ public final class LiveActivitiesTest {
         integrationHeading();
         nightColors();
         nowPlaying();
+        overDashboard();
         viewGoneAndAlarm();
         System.out.println("LiveActivitiesTest passed in " + TimeZone.getDefault().getID());
     }
@@ -471,6 +475,7 @@ public final class LiveActivitiesTest {
         assert Cards.fit(heights, 10, 30, 50, 0) == 0 : "only +3 more shows";
         assert Cards.fit(new int[] {100}, 10, 30, 100, 0) == 1 : "a lone card that fits needs no button";
         assert Cards.fit(new int[] {100}, 10, 30, 99, 0) == 0;
+        assert Cards.fit(new int[] {200, 200, 200}, 12, 0, 412, 0) == 2 : "with no button, no gap is kept for one";
         assert Cards.fit(heights, 10, 30, 320, 2) == 2 : "Maximum cards already left some out, so the button needs room";
         assert Cards.fit(new int[0], 10, 30, 320, 0) == 0 && Cards.fit(new int[0], 10, 30, 320, 4) == 0;
     }
@@ -745,10 +750,18 @@ public final class LiveActivitiesTest {
         Host refusing = new Host();
         refusing.subscribeRefused = true;
         LiveActivitiesPlugin retry = new LiveActivitiesPlugin();
+        List<Runnable> later = new ArrayList<>();
+        retry.later = (task, millis) -> {
+            assert millis == 30_000;
+            later.add(task);
+        };
         retry.start(refusing, map("activities", rows(activity("Custom", "sensor.solar_power"))));
         retry.execute("preview", new HashMap<String, Object>());
         assert refusing.entities().isEmpty() && refusing.statusError && refusing.status.contains("did not follow sensor.solar_power") : refusing.status;
+        assert later.size() == 1 : "one retry queued, as a quiet dashboard may send no event";
         refusing.subscribeRefused = false;
+        later.remove(0).run();
+        assert refusing.entities().equals(Collections.singleton("sensor.solar_power")) && !refusing.statusError;
         retry.onEvent("ks.screensaver.state", map("active", true));
         assert refusing.entities().equals(Collections.singleton("sensor.solar_power")) && !refusing.statusError;
 
@@ -982,6 +995,8 @@ public final class LiveActivitiesTest {
     static void integrationHeading() {
         Host host = new Host();
         LiveActivitiesPlugin plugin = new LiveActivitiesPlugin();
+        List<Runnable> lookupWaits = new ArrayList<>();
+        plugin.later = (task, millis) -> lookupWaits.add(task);
         Map<String, Object> washer = activity("Appliance", "sensor.washer_current_status", "title", "Washer",
             "values", rows(value("Primary value", "sensor.washer_remaining_time", "")));
         Map<String, Object> dryer = activity("Appliance", "sensor.dryer_current_status", "title", "Dryer");
@@ -1032,17 +1047,24 @@ public final class LiveActivitiesTest {
         assert host.sent.size() == 5;
         host.replies.get(4).onResult(true, map("name", "Roborock"), null);
         assert board(plugin).cards.get(1).heading.equals("Roborock");
+        // The failure also queued one ask for ten minutes on, for a showing that lasts; by then it is known, so nothing goes.
+        assert lookupWaits.size() == 1;
+        lookupWaits.remove(0).run();
+        assert host.sent.size() == 5 && board(plugin).cards.get(1).heading.equals("Roborock");
 
         // KS busy: nothing is out, so the next refresh tries again.
         Host crowded = new Host();
         LiveActivitiesPlugin busy = new LiveActivitiesPlugin();
+        List<Runnable> busyWaits = new ArrayList<>();
+        busy.later = (task, millis) -> busyWaits.add(task);
         crowded.busy = true;
         busy.start(crowded, map("activities", rows(washer), "heading", "Integration"));
         busy.execute("preview", new HashMap<String, Object>());
-        assert crowded.sent.isEmpty();
+        assert crowded.sent.isEmpty() && !busyWaits.isEmpty();
         crowded.busy = false;
-        hear(busy, "sensor.washer_current_status", "available", "running");
-        assert crowded.sent.size() == 1 && crowded.sent.get(0).get("type").equals("config/entity_registry/get_entries");
+        // With no event to come, as on a quiet dashboard, the queued ask sends it.
+        busyWaits.remove(busyWaits.size() - 1).run();
+        assert crowded.sent.size() == 1 && crowded.sent.get(0).get("type").equals("config/entity_registry/get_entries") : crowded.sent;
         // A reply after stop is dropped.
         busy.stop();
         crowded.replies.get(0).onResult(true, map("sensor.washer_current_status", map("platform", "lg_thinq")), null);
@@ -1099,19 +1121,46 @@ public final class LiveActivitiesTest {
         assert only(us).actions.toString().equals("[cooler, warmer]") && text(only(us).target).equals("72°");
         tap(us, "Climate:climate.den", "cooler");
         assert imperial.sent.get(1).toString().contains("temperature=71.0") : imperial.sent.get(1);
+        // Over the dashboard the state stays while an alarm hides the cards: a tap Android queued before that reaches nothing.
+        Host dash = new Host();
+        dash.alarmSupported = true;
+        LiveActivitiesPlugin lobby = new LiveActivitiesPlugin();
+        lobby.start(dash, map("activities", rows(activity("Climate", "climate.hall", "controls", true)), "dashboard", true));
+        dash.saverRead.onResult(true, false, null);
+        dash.alarmRead.onResult(true, map("phase", "idle"), null);
+        hear(lobby, "climate.hall", "available", "heat", "current_temperature", 21.5, "temperature", 21, "target_temp_step", 0.5,
+            "min_temp", 7, "max_temp", 30, "supported_features", 385, "hvac_action", "idle");
+        String warmer = only(lobby).action("warmer").target;
+        lobby.onEvent("ks.alarm.state", map("phase", "ringing"));
+        lobby.press("Climate:climate.hall", "warmer", warmer);
+        assert dash.sent.isEmpty() : dash.sent;
+        lobby.onEvent("ks.alarm.state", map("phase", "idle"));
+        lobby.press("Climate:climate.hall", "warmer", only(lobby).action("warmer").target);
+        assert dash.sent.size() == 1 : "and works again once they show";
         // A failed unit read is tried again at the next showing, not in a loop.
         Host flaky = new Host();
         LiveActivitiesPlugin again = new LiveActivitiesPlugin();
+        List<Runnable> waits = new ArrayList<>();
+        again.later = (task, millis) -> {
+            assert millis == 600_000;
+            waits.add(task);
+        };
         again.start(flaky, map("activities", rows(activity("Climate", "climate.den", "controls", true))));
         again.execute("preview", new HashMap<String, Object>());
         hear(again, "climate.den", "available", "cool", "temperature", 72, "supported_features", 1);
         flaky.replies.get(0).onResult(false, null, "unknown_error: boom");
         hear(again, "climate.den", "available", "cool", "temperature", 72, "supported_features", 1);
-        assert flaky.sent.size() == 1;
+        assert flaky.sent.size() == 1 && waits.size() == 1;
         again.execute("endPreview", new HashMap<String, Object>());
         again.execute("preview", new HashMap<String, Object>());
         hear(again, "climate.den", "available", "cool", "temperature", 72, "supported_features", 1);
         assert flaky.sent.size() == 2;
+        // Still following, as over the dashboard: ten minutes after a failure it asks again by itself.
+        flaky.replies.get(1).onResult(false, null, "unknown_error: boom");
+        assert waits.size() == 1 : "one wait at a time";
+        waits.remove(0).run();
+        hear(again, "climate.den", "available", "cool", "temperature", 72, "supported_features", 1);
+        assert flaky.sent.size() == 3 : flaky.sent;
         // A reply after stop is dropped.
         again.stop();
         flaky.replies.get(1).onResult(true, map("unit_system", map("temperature", "°C")), null);
@@ -1217,8 +1266,9 @@ public final class LiveActivitiesTest {
         // With the read turned away (the plugin's own requests fill KS's budget) the cards stay hidden and ask again a
         // second later until KS takes it.
         List<Runnable> retries = new ArrayList<>();
+        List<Long> delays = new ArrayList<>();
         plugin.later = (task, millis) -> {
-            assert millis == 1_000;
+            delays.add(millis);
             retries.add(task);
         };
         plugin.onEvent("ks.screensaver.state", map("active", true));
@@ -1244,12 +1294,15 @@ public final class LiveActivitiesTest {
         assert retries.isEmpty() && host.log.get(host.log.size() - 1).equals("hide");
         host.saverRead.onResult(true, true, null);
         assert host.log.get(host.log.size() - 1).equals("show") : "recovers on its own";
-        // After 40 retries it stops and waits for KS's next screensaver event.
+        // After 40 retries a second apart it keeps asking every 30 seconds, for a kiosk that sends no screensaver event.
         plugin.onEvent("ks.screensaver.appearance", cleared);
         host.saverBusy = true;
+        delays.clear();
         plugin.onEvent("ks.screensaver.appearance", gone);
-        for (int i = 0; i < 40; i++) retries.remove(0).run();
-        assert retries.isEmpty() && host.log.get(host.log.size() - 1).equals("hide") : "bounded";
+        for (int i = 0; i < 41; i++) retries.remove(0).run();
+        assert retries.size() == 1 && host.log.get(host.log.size() - 1).equals("hide") : "still asking";
+        assert delays.subList(0, 40).stream().allMatch(d -> d == 1_000) && delays.get(40) == 30_000 && delays.get(41) == 30_000 : delays;
+        retries.clear();
         host.saverBusy = false;
         plugin.onEvent("ks.screensaver.state", map("active", true));
         assert host.log.get(host.log.size() - 1).equals("show");
@@ -1517,4 +1570,117 @@ public final class LiveActivitiesTest {
         release.stop();
     }
 
+
+    static void overDashboard() {
+        // Issue #2: with Show over the dashboard on, cards whose Show condition holds show while the screensaver is off,
+        // under KS's pages and menu. With none showing, nothing is drawn or takes touches.
+        Map<String, Object> dishwasher = activity("Appliance", "sensor.dw", "title", "Dishwasher", "showWhen", "When state is",
+            "whenStates", "run");
+        Host host = new Host();
+        LiveActivitiesPlugin plugin = new LiveActivitiesPlugin();
+        host.alarmSupported = true;
+        plugin.start(host, map("activities", rows(dishwasher), "dashboard", true));
+        assert host.status.endsWith("Waiting for Kiosk Satellite.") || host.status.startsWith("Waiting for Kiosk Satellite") : host.status;
+        host.saverRead.onResult(true, false, null);
+        assert host.status.equals("Waiting for Kiosk Satellite to report its alarm state.") : host.status;
+        host.alarmRead.onResult(true, map("phase", "idle"), null);
+        assert host.entities().contains("sensor.dw") && !host.log.contains("show") : "followed, nothing to show yet: " + host.log;
+        assert host.status.endsWith("Waiting for Home Assistant.") : host.status;
+        hear(plugin, "sensor.dw", "available", "off");
+        assert host.status.endsWith("None meets its Show condition now.") : host.status;
+        hear(plugin, "sensor.dw", "available", "run");
+        assert host.log.get(host.log.size() - 1).equals("show") && !host.spec.onTop() : "in the dashboard's plane";
+        hear(plugin, "sensor.dw", "available", "off");
+        assert host.log.get(host.log.size() - 1).equals("hide") && host.entities().contains("sensor.dw") : "still followed";
+        hear(plugin, "sensor.dw", "available", "run");
+        assert host.log.get(host.log.size() - 1).equals("show");
+
+        // The screensaver takes over: the same cards over it, and back under KS's pages when it ends.
+        plugin.onEvent("ks.screensaver.state", map("active", true));
+        assert host.log.get(host.log.size() - 1).equals("show") && host.spec.onTop();
+        plugin.onEvent("ks.screensaver.state", map("active", false));
+        assert host.log.get(host.log.size() - 1).equals("show") && !host.spec.onTop();
+
+        // A night Clock that clears its widgets hides the cards but keeps the entities followed, and dismissing it (the
+        // view goes before the state) neither drops them nor carries the night colors onto the dashboard.
+        Map<String, Object> cleared = map("view", "clock", "night", true, "textColor", 0xFFFF0000, "backgroundColor", 0xFF000000,
+            "widgetsHidden", true, "nowPlaying", false);
+        plugin.onEvent("ks.screensaver.state", map("active", true));
+        plugin.onEvent("ks.screensaver.appearance", cleared);
+        assert host.log.get(host.log.size() - 1).equals("hide") && host.entities().contains("sensor.dw");
+        plugin.onEvent("ks.screensaver.appearance", map("view", null, "night", false, "widgetsHidden", false, "nowPlaying", false));
+        plugin.onEvent("ks.screensaver.appearance", cleared);
+        plugin.onEvent("ks.screensaver.state", map("active", false));
+        assert host.log.get(host.log.size() - 1).equals("show") && !host.spec.onTop() && host.entities().contains("sensor.dw");
+        assert !board(plugin).style.night : "day colors on the dashboard";
+        assert board(plugin).cards.size() == 1 : "what the entity said is kept";
+        plugin.onEvent("ks.screensaver.appearance", map("view", null, "night", false, "widgetsHidden", false, "nowPlaying", false));
+
+        // Show preview on the dashboard stays on top, over the settings page, and shows every card.
+        hear(plugin, "sensor.dw", "available", "off");
+        plugin.execute("preview", new HashMap<String, Object>());
+        assert host.log.get(host.log.size() - 1).equals("show") && host.spec.onTop();
+        plugin.execute("endPreview", new HashMap<String, Object>());
+        assert host.log.get(host.log.size() - 1).equals("hide");
+
+        // KS refusing a show over its limit: one retry a second later draws the cards, with no other event to help.
+        List<Runnable> retries = new ArrayList<>();
+        plugin.later = (task, millis) -> {
+            assert millis == 1_000;
+            retries.add(task);
+        };
+        hear(plugin, "sensor.dw", "available", "off");
+        host.showBusy = true;
+        hear(plugin, "sensor.dw", "available", "run");
+        hear(plugin, "sensor.dw", "available", "run");
+        assert host.log.get(host.log.size() - 1).equals("hide") && retries.size() == 1 : "refused, one retry queued";
+        assert host.status.endsWith("Waiting to show them.") : host.status;
+        host.showBusy = false;
+        retries.remove(0).run();
+        assert host.log.get(host.log.size() - 1).equals("show") && retries.isEmpty();
+
+        // Ending the preview while KS refuses the move under its pages: the top-layer overlay is taken down, not left
+        // over the menu, and the retry puts the cards on the dashboard.
+        plugin.execute("preview", new HashMap<String, Object>());
+        assert host.spec.onTop();
+        host.showBusy = true;
+        plugin.execute("endPreview", new HashMap<String, Object>());
+        assert host.log.get(host.log.size() - 1).equals("hide") && retries.size() == 1 : host.log;
+        host.showBusy = false;
+        retries.remove(0).run();
+        assert host.log.get(host.log.size() - 1).equals("show") && !host.spec.onTop();
+
+        // An alarm's sunrise and ringing hide the dashboard cards too; Snooze brings them back. They stay followed.
+        plugin.onEvent("ks.alarm.state", map("phase", "ringing"));
+        assert host.log.get(host.log.size() - 1).equals("hide") && host.entities().contains("sensor.dw");
+        assert host.status.endsWith("Hidden during the alarm.") : host.status;
+        plugin.onEvent("ks.alarm.state", map("phase", "snoozed"));
+        assert host.log.get(host.log.size() - 1).equals("show") && !host.spec.onTop();
+
+        // A busy subscribe's slow retry does not hold back the quick one for a refused show.
+        List<Long> delays = new ArrayList<>();
+        retries.clear();
+        plugin.later = (task, millis) -> {
+            delays.add(millis);
+            retries.add(task);
+        };
+        hear(plugin, "sensor.dw", "available", "off");
+        host.subscribeRefused = true;
+        host.showBusy = true;
+        plugin.configure(map("activities", rows(dishwasher, activity("Custom", "sensor.extra")), "dashboard", true));
+        hear(plugin, "sensor.dw", "available", "run");
+        assert delays.contains(30_000L) && delays.contains(1_000L) : delays;
+        host.subscribeRefused = false;
+        host.showBusy = false;
+        for (Runnable retry : new ArrayList<>(retries)) retry.run();
+        assert host.log.get(host.log.size() - 1).equals("show") && host.entities().contains("sensor.extra");
+        plugin.configure(map("activities", rows(dishwasher), "dashboard", true));
+
+        // Off, the dashboard gets nothing and nothing is followed.
+        hear(plugin, "sensor.dw", "available", "run");
+        assert host.log.lastIndexOf("show") > host.log.lastIndexOf("hide") : host.log;
+        plugin.configure(map("activities", rows(dishwasher)));
+        assert host.log.get(host.log.size() - 1).equals("hide") && host.entities().isEmpty();
+        plugin.stop();
+    }
 }
