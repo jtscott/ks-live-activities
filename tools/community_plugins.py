@@ -658,7 +658,7 @@ def _validate_dex(jar):
                 raise ValueError('Expanded DEX exceeds 4 MB')
             try:
                 with archive.open(entry) as stream:
-                    body = stream.read(MAX_PACKAGE_BYTES - expanded + 1)
+                    body = stream.read(entry.file_size + 1)  # Within the declared size checked above.
             except (zipfile.BadZipFile, zlib.error, EOFError) as error:  # A forged size or broken data.
                 raise ValueError('plugin.jar is not a valid JAR file') from error
             if not body:
