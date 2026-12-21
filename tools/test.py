@@ -36,3 +36,19 @@ subprocess.run([sys.executable, str(root / 'tools/test_plugin_manifest.py')], ch
 subprocess.run([sys.executable, str(root / "tools/test_plugin_assets.py")], check=True)
 
 subprocess.run([sys.executable, str(root / "tools/test_community_plugins.py")], check=True)
+
+# Kiosk Satellite refuses to install a manifest with a setting description over 400 characters ("Invalid description").
+import json
+def descriptions(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == 'description' and isinstance(value, str):
+                yield value
+            yield from descriptions(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from descriptions(value)
+manifest = json.loads((root / 'kiosk-satellite-plugin.json').read_text())
+long = [text[:60] for text in descriptions(manifest.get('settings', [])) if len(text) > 400]
+assert not long, f'Setting descriptions over 400 characters: {long}'
+print('Setting descriptions are within 400 characters.')
