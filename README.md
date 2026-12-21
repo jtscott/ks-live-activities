@@ -232,11 +232,13 @@ The plugin reads the alarm phase and, for a Timers activity, the kiosk's timers 
 
 ## Credits
 
-- [Kiosk Satellite](https://github.com/jxlarrea/kiosk-satellite) by Javier Larrea, whose [plugin SDK and tools](https://github.com/jxlarrea/kiosk-satellite-plugins) (Apache-2.0) are in `sdk/` and `tools/`, taken from that repository on 2026-10-26 and last refreshed on 2026-12-20. `tools/community_plugins.py` adds one change: it checks each DEX file's declared size and reads at most the 4 MB limit, so a small compressed JAR cannot expand in memory before it is refused, and it refuses a forged size or broken data as an invalid JAR.
+- [Kiosk Satellite](https://github.com/jxlarrea/kiosk-satellite) by Javier Larrea, whose [plugin SDK and tools](https://github.com/jxlarrea/kiosk-satellite-plugins) (Apache-2.0) are in `sdk/` and `tools/`, taken from that repository on 2026-10-26 and last refreshed on 2026-12-20. `tools/community_plugins.py` adds one change: it checks each DEX file's declared size and reads at most its declared size, so a small compressed JAR cannot expand in memory before it is refused, and it refuses a forged size or broken data as an invalid JAR.
 
 ## Development
 
 Needs JDK 17+, Python 3 and an Android SDK with platform 35 and build-tools.
+
+Maintenance follows a two-week cycle; see [MAINTENANCE.md](MAINTENANCE.md) for its scope and rules.
 
 ```sh
 export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
