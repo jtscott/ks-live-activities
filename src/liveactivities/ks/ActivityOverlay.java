@@ -124,6 +124,14 @@ final class ActivityOverlay implements OverlayFactory {
         return Math.min(1, n);
     }
 
+    /**
+     * Milliseconds from [now] to 40 ms after the next whole-second boundary of a countdown ending at [endsAt], when its
+     * text changes: 40 to 1039 ms, so a tick landing on its target waits a full second and never spins.
+     */
+    static long secondDelay(long endsAt, long now) {
+        return Math.floorMod(endsAt - now, 1000L) + 40;
+    }
+
     /** The widest a capped column may be when its row offers [offered] px, after [reserve] px of fixed parts beside it. */
     static int cap(int offered, int reserve, float share) {
         return Math.max(0, Math.min(offered, Math.round((offered - reserve) * share)));
@@ -223,8 +231,15 @@ final class ActivityOverlay implements OverlayFactory {
          */
         private int room = Integer.MAX_VALUE;
         private boolean running;
+        /** The window shows, so the seconds tick has something to update. */
+        private boolean visible = true;
         final Gate gate = new Gate();
         private final Runnable tick = this::render;
+        /** What a running timer's card moves each second, in place: its countdown text and its bar. */
+        private final List<Runnable> ticking = new ArrayList<>();
+        /** A countdown's end, in epoch ms, to tick half a second off its changes; 0 for none. */
+        private long phase;
+        private final Runnable second = this::second;
 
         Stack(Context context, KsTheme theme) {
             super(context);
@@ -243,6 +258,14 @@ final class ActivityOverlay implements OverlayFactory {
             schedule();
         }
 
+        @Override protected void onWindowVisibilityChanged(int visibility) {
+            super.onWindowVisibilityChanged(visibility);
+            visible = visibility == VISIBLE;
+            // Back on screen: bring the countdowns and bars up to date now, not a second later.
+            if (visible && running) second();
+            else scheduleSecond();
+        }
+
         @Override protected void onDetachedFromWindow() {
             halt();
             super.onDetachedFromWindow();
@@ -251,6 +274,7 @@ final class ActivityOverlay implements OverlayFactory {
         void halt() {
             running = false;
             removeCallbacks(tick);
+            removeCallbacks(second);
             gate.reset(); // a gesture cut short by removal never sends ACTION_UP here
         }
 
@@ -262,6 +286,24 @@ final class ActivityOverlay implements OverlayFactory {
             long next = now - now % 60_000 + 60_250;
             for (Cards.Card card : drawn.cards) if (card.noteUntil > now) next = Math.min(next, card.noteUntil + 50);
             postDelayed(tick, next - now);
+            scheduleSecond();
+        }
+
+        /** Ticks each second while a timer counts down and the window shows, just after its countdown changes. */
+        private void scheduleSecond() {
+            removeCallbacks(second);
+            if (!running || !visible || ticking.isEmpty()) return;
+            postDelayed(second, secondDelay(phase, System.currentTimeMillis()));
+        }
+
+        /** Updates the countdowns and bars in place: never rebuilds the cards, so a tap in progress is never lost. */
+        private void second() {
+            try {
+                for (Runnable update : ticking) update.run();
+            } catch (RuntimeException failed) {
+                // Main thread, outside KS's guard: the next render redraws them.
+            }
+            scheduleSecond();
         }
 
         /**
@@ -281,6 +323,8 @@ final class ActivityOverlay implements OverlayFactory {
                 k = drawn.scale / 100f;
                 removeAllViews();
                 cards.clear();
+                ticking.clear();
+                phase = 0;
                 setGravity("right".equals(drawn.align) ? Gravity.RIGHT : "center".equals(drawn.align) ? Gravity.CENTER_HORIZONTAL : Gravity.LEFT);
                 ZonedDateTime now = ZonedDateTime.now(ZoneId.systemDefault());
                 for (Cards.Card card : drawn.cards) {
@@ -358,7 +402,7 @@ final class ActivityOverlay implements OverlayFactory {
 
             // Header: where the data comes from, and whether it is live.
             LinearLayout header = row();
-            header.addView(icon("mdi:home-assistant", "onSurfaceVariant"), square(15, 6));
+            header.addView(icon(c.headingIcon, "onSurfaceVariant"), square(15, 6));
             header.addView(single(c.heading, 12, 500, "onSurfaceVariant"), new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
             String role = live ? "success" : Cards.UNAVAILABLE.equals(c.connection) ? "error" : "tertiary";
             View dot = new View(getContext());
@@ -392,9 +436,17 @@ final class ActivityOverlay implements OverlayFactory {
                 LinearLayout right = new Capped(VERTICAL, dp(32 + 12), VALUE_SHARE);
                 right.setGravity(Gravity.END);
                 if (c.primary != null) {
-                    TextView primary = single(c.primary.format(now, locale), 22, 600, "onSurface");
+                    final TextView primary = single(c.primary.format(now, locale), 22, 600, "onSurface");
                     primary.setGravity(Gravity.END);
                     right.addView(primary);
+                    final Cards.Value value = c.primary;
+                    if (value.seconds) {
+                        if (phase == 0) phase = value.until.toEpochMilli();
+                        ticking.add(() -> {
+                            String text = value.format(ZonedDateTime.now(ZoneId.systemDefault()), locale);
+                            if (!text.contentEquals(primary.getText())) primary.setText(text);
+                        });
+                    }
                 }
                 if (c.secondary != null) {
                     String value = c.secondary.format(now, locale);
@@ -409,8 +461,9 @@ final class ActivityOverlay implements OverlayFactory {
             }
             card.addView(main, below(12));
 
-            if (Settings.PROGRESS.equals(c.layout) && c.progress != null) {
-                Bar bar = new Bar(c.progress.floatValue());
+            if (Settings.PROGRESS.equals(c.layout) && c.progressAt(System.currentTimeMillis()) != null) {
+                final Bar bar = new Bar(c);
+                if (c.progressEndsAt != null) ticking.add(bar::invalidate);
                 LayoutParams params = new LayoutParams(LayoutParams.MATCH_PARENT, dp(8));
                 params.topMargin = dp(14);
                 card.addView(bar, params);
@@ -561,10 +614,10 @@ final class ActivityOverlay implements OverlayFactory {
 
         /**
          * A rounded bar: the track, and the part done, in the accent, one color or a gradient. Colors are read here, not
-         * in onDraw, where an error ends the app.
+         * in onDraw, where an error ends the app. A running timer's fill is worked out as it is drawn.
          */
         private final class Bar extends View {
-            private final float fraction;
+            private final Cards.Card card;
             private final Settings.Style style = drawn.style;
             private final int track = color("surfaceContainerHighest");
             private final int fill = style.barColor != null ? style.barColor : color("primary");
@@ -573,9 +626,9 @@ final class ActivityOverlay implements OverlayFactory {
             /** Spans the whole track, so the fill shows the part of it reached. Null for one color. */
             private LinearGradient gradient;
 
-            Bar(float fraction) {
+            Bar(Cards.Card card) {
                 super(Stack.this.getContext());
-                this.fraction = fraction;
+                this.card = card;
             }
 
             @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
@@ -589,6 +642,8 @@ final class ActivityOverlay implements OverlayFactory {
                 paint.setColor(track);
                 rect.set(0, 0, getWidth(), getHeight());
                 canvas.drawRoundRect(rect, radius, radius, paint);
+                Double at = card.progressAt(System.currentTimeMillis());
+                float fraction = at == null ? 0 : at.floatValue();
                 if (fraction <= 0) return;
                 paint.setColor(fill);
                 paint.setShader(gradient);

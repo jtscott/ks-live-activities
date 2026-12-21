@@ -31,6 +31,9 @@ public final class LiveActivitiesTest {
         /** Plays KS 2026.10.39 and older, which ignore minAppVersion and refuse an event they do not know. */
         CommandCallback alarmRead;
         boolean alarmSupported, alarmBusy;
+        /** Plays a host revoked at stop: its calls throw. */
+        boolean revoked;
+        int alarmReads;
         boolean older;
         /** Turns the screensaver read away the way KS does over its request limit. */
         boolean saverBusy;
@@ -40,11 +43,32 @@ public final class LiveActivitiesTest {
         String status;
         boolean statusError;
         final List<String> results = new ArrayList<>();
+        /** timers.state: refused as on KS before 2026.12.11, or busy. getTimers turned away as busy. */
+        boolean timersOlder, timersBusy, timersReadBusy, controlBusy;
+        CommandCallback timersRead;
+        int timersReads;
+        final List<Map<String, Object>> controls = new ArrayList<>();
+        final List<CommandCallback> controlReplies = new ArrayList<>();
 
         public void executeCommand(String command, Map<String, Object> arguments, CommandCallback callback) {
+            if (command.equals("getTimers")) {
+                assert subscriptions.contains("timers.state") : "subscribe first, then read";
+                if (timersReadBusy) throw new IllegalStateException("too_many_pending");
+                timersRead = callback;
+                timersReads++;
+                return;
+            }
+            if (command.equals("controlTimer")) {
+                if (controlBusy) throw new IllegalStateException("too_many_pending");
+                controls.add(arguments);
+                controlReplies.add(callback);
+                return;
+            }
             if (command.equals("getAlarmState")) {
                 assert subscriptions.contains("alarm.state");
                 if (alarmBusy) throw new IllegalStateException("too_many_pending");
+                alarmReads++;
+                if (revoked) throw new SecurityException("plugin session revoked");
                 alarmRead = callback;
                 return;
             }
@@ -60,6 +84,11 @@ public final class LiveActivitiesTest {
         public void subscribe(String event) {
             if (event.equals("alarm.state") && !alarmSupported) throw new IllegalArgumentException("Unknown event");
             if (older && event.equals("screensaver.appearance")) throw new IllegalArgumentException("Unknown event: " + event);
+            if (event.equals("timers.state")) {
+                if (timersOlder) throw new IllegalArgumentException("Unknown event: " + event);
+                if (timersBusy) throw new IllegalStateException("too_many_requests");
+                assert !subscriptions.contains(event) : "subscribed twice to " + event;
+            }
             if (event.startsWith("ha.entity.")) {
                 if (subscribeRefused) throw new IllegalStateException("too_many_requests");
                 long entities = subscriptions.stream().filter(e -> e.startsWith("ha.entity.")).count();
@@ -205,6 +234,9 @@ public final class LiveActivitiesTest {
         nowPlaying();
         overDashboard();
         viewGoneAndAlarm();
+        timerCards();
+        kioskTimers();
+        restart();
         System.out.println("LiveActivitiesTest passed in " + TimeZone.getDefault().getID());
     }
 
@@ -1682,5 +1714,425 @@ public final class LiveActivitiesTest {
         plugin.configure(map("activities", rows(dishwasher)));
         assert host.log.get(host.log.size() - 1).equals("hide") && host.entities().isEmpty();
         plugin.stop();
+    }
+
+    static final long MS = T0.toEpochMilli();
+
+    static Map<String, Object> timer(String id, String name, long remaining, long duration, boolean active, boolean finished,
+            String origin, Long endsAt) {
+        return map("id", id, "name", name, "remaining", remaining, "duration", duration, "active", active, "finished", finished,
+            "origin", origin, "canEdit", true, "endsAt", endsAt);
+    }
+
+    static Map<String, Object> timersPayload(Object... timers) {
+        return map("canStart", true, "now", MS, "timers", rows(timers));
+    }
+
+    static Map<String, Object> timersRow(Object... more) {
+        Map<String, Object> row = activity("Timers", "", "controls", true);
+        row.putAll(map(more));
+        return row;
+    }
+
+    static List<String> ids(Cards.Card card) {
+        List<String> out = new ArrayList<>();
+        for (Cards.Action action : card.actions) out.add(action.id);
+        return out;
+    }
+
+    static void timerCards() {
+        Settings.Activity row = first(timersRow());
+        assert row.type.equals(Settings.TIMERS) && row.key.equals("Timers") && row.controls && row.entities().isEmpty();
+        // Running: a seconds countdown from endsAt, a bar that fills as it is drawn, Pause and Cancel.
+        List<Cards.Timer> list = Cards.timers(timersPayload(timer("a", "Tea", 240, 300, true, false, "", MS + 240_000L),
+            timer("b", "", 90, 600, false, false, "Kitchen", null), timer("c", "Pasta", 0, 0, false, true, "", null),
+            timer("d", "Zero", 5, 0, true, false, "", MS + 5_000L), map("name", "no id")));
+        assert list.size() == 4 : "an entry without an ID drops out";
+        Cards.Card running = Cards.timerCard(row, list.get(0), null, null, NOW);
+        assert running.key.equals("Timers/a") && running.title.equals("Tea") && running.heading.equals("Kiosk Satellite");
+        assert running.headingIcon.equals("mdi:timer-outline") && running.layout.equals(Settings.PROGRESS) && running.live();
+        assert text(running.status).equals("Running") && text(running.primary).equals("4:00") : text(running.primary);
+        assert running.primary.equals(Cards.Value.countdown(Instant.ofEpochMilli(MS + 240_000L))) && running.primary.seconds;
+        assert !running.primary.equals(Cards.Value.until(Instant.ofEpochMilli(MS + 240_000L))) : "seconds is part of equals";
+        assert running.progress == null && running.progressEndsAt == MS + 240_000L && running.progressDuration == 300_000L;
+        assert ids(running).equals(Arrays.asList("timerPause", "timerCancel")) : ids(running);
+        assert running.action("timerPause").target.equals("controlTimer pause a");
+        // Live progress: 60 of 300 seconds gone, then later, then clamped at both ends.
+        assert Math.abs(running.progressAt(MS) - 0.2) < 1e-9;
+        assert Math.abs(running.progressAt(MS + 90_000) - 0.5) < 1e-9;
+        assert running.progressAt(MS + 999_999) == 1.0 && running.progressAt(MS - 999_999) == 0.0;
+        // Paused, shared: the time left, a fixed bar, the sharing kiosk as heading, Resume and Cancel.
+        Cards.Card paused = Cards.timerCard(row, list.get(1), null, null, NOW);
+        assert paused.title.equals("Timer") && paused.heading.equals("Kitchen") && text(paused.status).equals("Paused");
+        assert text(paused.primary).equals("1:30") && !paused.primary.seconds && paused.progressEndsAt == null;
+        assert Math.abs(paused.progress - 0.85) < 1e-9 && paused.progressAt(MS + 999_999) == paused.progress : "a paused bar stays";
+        assert ids(paused).equals(Arrays.asList("timerResume", "timerCancel"));
+        // Ringing: Done, no bar, Dismiss only.
+        Cards.Card ringing = Cards.timerCard(row, list.get(2), null, null, NOW);
+        assert text(ringing.status).equals("Ringing") && text(ringing.primary).equals("Done") && ringing.progressAt(MS) == null;
+        assert ids(ringing).equals(Collections.singletonList("timerDismiss"));
+        // Zero duration: counts down, no bar.
+        Cards.Card zero = Cards.timerCard(row, list.get(3), null, null, NOW);
+        assert text(zero.primary).equals("0:05") && zero.progressAt(MS) == null;
+        // A paused timer longer than its duration (changed since) still fills within 0..1.
+        Cards.Card over = Cards.timerCard(row, Cards.timers(timersPayload(timer("e", "", 900, 600, false, false, "", null))).get(0), null, null, NOW);
+        assert over.progress == 0.0;
+        // Controls off: no buttons.
+        Settings.Activity plain = first(timersRow("controls", false));
+        assert !plain.controls && Cards.timerCard(plain, list.get(0), null, null, NOW).actions.isEmpty();
+        assert Cards.timerCard(plain, list.get(2), null, null, NOW).actions.isEmpty();
+        // A press out: its buttons are off and it says so.
+        Cards.Card sending = Cards.timerCard(row, list.get(0), new Cards.Pending("timerPause", "pause", null), null, NOW);
+        assert !sending.action("timerPause").enabled && sending.note.equals("Sending pause…");
+
+        // Countdown formatting: rounded up to whole seconds, h:mm:ss from an hour, clamped at 0:00.
+        assert text(Cards.Value.countdown(T0.plusMillis(1_500))).equals("0:02");
+        assert text(Cards.Value.countdown(T0.plusMillis(1_000))).equals("0:01");
+        assert text(Cards.Value.countdown(T0.plusMillis(1))).equals("0:01");
+        assert text(Cards.Value.countdown(T0)).equals("0:00");
+        assert text(Cards.Value.countdown(T0.minusSeconds(30))).equals("0:00");
+        assert text(Cards.Value.countdown(T0.plusSeconds(61))).equals("1:01");
+        assert text(Cards.Value.countdown(T0.plusSeconds(3_723))).equals("1:02:03");
+        assert Cards.clock(36_000).equals("10:00:00") && Cards.clock(-5).equals("0:00");
+        // The seconds tick: 40 ms after the countdown's next change, at least 40 ms away, so it cannot spin.
+        long ends = MS + 240_300;
+        assert ActivityOverlay.secondDelay(ends, MS) == 340 : ActivityOverlay.secondDelay(ends, MS);
+        assert ActivityOverlay.secondDelay(ends, MS + 340) == 1_000 : "on its exact target: the next second";
+        assert ActivityOverlay.secondDelay(ends, MS + 300) == 40 : "on the change itself: just after it";
+        assert ActivityOverlay.secondDelay(ends, MS + 200) == 140 : "just before a change: that change";
+        assert ActivityOverlay.secondDelay(ends, MS + 50) == 290;
+        for (long t = MS; t < MS + 3_000; t += 7) {
+            long d = ActivityOverlay.secondDelay(ends, t);
+            assert d >= 40 && d < 1_040 && Math.floorMod(ends - (t + d), 1000L) == 960 : t + " " + d;
+        }
+        // A running timer without endsAt counts down from the reply's clock instead of reading as paused.
+        Cards.Timer noEnd = Cards.timers(timersPayload(timer("n", "", 30, 60, true, false, "", null))).get(0);
+        assert Long.valueOf(MS + 30_000L).equals(noEnd.endsAt) : noEnd.endsAt;
+        Cards.Card noEndCard = Cards.timerCard(row, noEnd, null, null, NOW);
+        assert text(noEndCard.status).equals("Running") && text(noEndCard.primary).equals("0:30") && noEndCard.progressEndsAt != null;
+        assert Cards.timers(timersPayload(timer("p", "", 30, 60, false, false, "", null))).get(0).endsAt == null : "paused keeps none";
+
+        // A Vacuum and a Timers row: the timer's action IDs never meet the vacuum's.
+        Map<String, Object> rex = activity("Vacuum", "vacuum.rex", "vacuumControls", controls("Pause", "Stop"));
+        Settings both = Settings.parse(map("activities", rows(rex, timersRow())));
+        Cards.Card vacuum = Cards.card(both.followed.get(0), heard("vacuum.rex", entity("available", "paused", "supported_features", 8192 | 8)),
+            null, null, NOW, Locale.US, false, null, "Home Assistant");
+        Set<String> vacuumIds = new HashSet<>(ids(vacuum));
+        assert vacuumIds.equals(new HashSet<>(Arrays.asList("resume", "stop"))) : vacuumIds;
+        for (Cards.Card card : Arrays.asList(running, paused, ringing)) {
+            for (String id : ids(card)) assert !vacuumIds.contains(id) && Cards.timerCommand(id).matches("pause|resume|cancel|dismiss") : id;
+        }
+
+        // A row switched from Appliance to Timers keeps its saved, now hidden, fields: none of them apply.
+        Map<String, Object> switched = activity("Timers", "sensor.washer", "title", "Washer", "icon", "mdi:washing-machine",
+            "values", rows(value("Progress", "sensor.washer_progress", "")), "showWhen", "When state is", "whenStates", "run",
+            "action", "script.pause_washer", "actionLabel", "Pause", "controls", false);
+        Settings stale = Settings.parse(map("activities", rows(switched)));
+        Settings.Activity t = stale.followed.get(0);
+        assert t.key.equals("Timers") && t.entity.isEmpty() && t.values.isEmpty() && t.action.isEmpty() && t.title.isEmpty();
+        assert t.showWhen.equals(Settings.ALWAYS) && stale.entities.isEmpty() && stale.sources().isEmpty() && stale.problems.isEmpty();
+        // Timers stay out of the 16: sixteen entities above them still leave the Timers row followed.
+        List<Object> many = new ArrayList<>();
+        for (int i = 0; i < 16; i++) many.add(activity("Custom", "sensor.s" + i));
+        many.add(timersRow());
+        Settings full = Settings.parse(map("activities", many));
+        assert full.followed.size() == 17 && full.entities.size() == 16 && full.timers != null && full.problems.isEmpty();
+        // A second Timers row is left out, with a note.
+        Settings twice = Settings.parse(map("activities", rows(timersRow(), timersRow())));
+        assert twice.followed.size() == 1 && twice.timers == twice.followed.get(0)
+            && twice.problems.equals(Collections.singletonList("A second Timers activity is left out: the first one already shows every timer."));
+        // The first enabled one is the one used.
+        Settings second = Settings.parse(map("activities", rows(timersRow("enabled", false), timersRow())));
+        assert second.timers != null && second.timers.key.equals("Timers#1") && second.problems.isEmpty();
+        // The KS wording for a timer control's timeout.
+        assert LiveActivitiesPlugin.failure("pause", "timeout: no answer", true).startsWith("No answer from Kiosk Satellite.");
+        assert LiveActivitiesPlugin.failure("pause", "timeout: no answer").startsWith("No answer from Home Assistant.");
+        assert LiveActivitiesPlugin.failure("pause", "busy", true).equals("Kiosk Satellite is busy. Try again.");
+    }
+
+    /** A second session on the same plugin object starts from nothing the first one knew or asked. */
+    static void restart() {
+        List<Runnable> waits = new ArrayList<>();
+        LiveActivitiesPlugin plugin = new LiveActivitiesPlugin();
+        plugin.later = (task, millis) -> waits.add(task);
+        Map<String, Object> washer = map("activities", rows(activity("Appliance", "sensor.washer")), "heading", "Integration");
+        Host first = new Host();
+        first.alarmSupported = true;
+        plugin.start(first, washer);
+        PluginHost.CommandCallback oldSaver = first.saverRead, oldAppearance = first.appearanceRead;
+        first.saverRead = null;
+        plugin.onEvent("ks.screensaver.state", map("active", true));
+        first.alarmRead.onResult(false, null, "timeout"); // a retry queued for this host
+        plugin.onEvent("ks.alarm.state", map("phase", "ringing"));
+        plugin.onEvent("ks.screensaver.appearance", map("view", "clock", "night", true, "textColor", 0xFFFF0000, "backgroundColor", 0xFF000000));
+        plugin.onEvent("ks.alarm.state", map("phase", "idle"));
+        first.saverRead.onResult(true, true, null);
+        hear(plugin, "sensor.washer", "available", "run");
+        assert first.sent.size() == 1 && board(plugin).style.night : "a registry lookup out, night colors on";
+        plugin.onEvent("ks.alarm.state", map("phase", "ringing"));
+        plugin.stop();
+        first.revoked = true;
+
+        // KS without alarm events this time, and no Night colors.
+        Host second = new Host();
+        plugin.start(second, washer);
+        oldSaver.onResult(true, true, null);
+        oldAppearance.onResult(true, map("view", "clock", "night", true, "textColor", 0xFFFF0000, "backgroundColor", 0xFF000000), null);
+        assert !second.log.contains("show") : "an answer to the last session's read: " + second.log;
+        assert waits.size() == 1;
+        waits.clear(); // the old alarm retry; this session has no alarm to read, so see below
+        second.saverRead.onResult(true, true, null);
+        assert second.log.contains("show") : "no alarm left over from the last session: " + second.log;
+        hear(plugin, "sensor.washer", "available", "run");
+        assert !board(plugin).style.night : "no night colors left over";
+        assert second.sent.size() == 1 && "config/entity_registry/get_entries".equals(second.sent.get(0).get("type"))
+            : "a lookup out at stop does not block this session's: " + second.sent;
+        plugin.stop();
+
+        // Answers to reads the last session made, before any event bumped their revisions, lose to the new session.
+        Host quiet = new Host();
+        plugin.start(quiet, washer);
+        PluginHost.CommandCallback quietSaver = quiet.saverRead, quietAppearance = quiet.appearanceRead;
+        plugin.stop();
+        Host fresh = new Host();
+        plugin.start(fresh, washer);
+        quietSaver.onResult(true, true, null);
+        quietAppearance.onResult(true, map("view", "clock", "night", true, "textColor", 0xFFFF0000, "backgroundColor", 0xFF000000), null);
+        assert !fresh.log.contains("show") : "the last session's screensaver read won: " + fresh.log;
+        fresh.saverRead.onResult(true, true, null);
+        hear(plugin, "sensor.washer", "available", "run");
+        assert fresh.log.contains("show") && !board(plugin).style.night : "the last session's appearance read won";
+        plugin.stop();
+
+        // An alarm retry queued for the last session's host leaves it alone while this session reads its own.
+        Host old = new Host();
+        old.alarmSupported = true;
+        plugin.start(old, washer);
+        old.alarmRead.onResult(false, null, "timeout");
+        plugin.stop();
+        old.revoked = true;
+        Host next = new Host();
+        next.alarmSupported = true;
+        plugin.start(next, washer);
+        int asked = old.alarmReads;
+        try {
+            waits.remove(0).run();
+        } catch (RuntimeException escaped) {
+            throw new AssertionError("escaped the main thread: " + escaped);
+        }
+        assert old.alarmReads == asked && waits.isEmpty() : "asked the last session's host again";
+        plugin.stop();
+
+        // Revoked just before stop: the alarm retry on the main thread swallows the throw.
+        Host revoking = new Host();
+        revoking.alarmSupported = true;
+        plugin.start(revoking, washer);
+        revoking.alarmRead.onResult(false, null, "timeout");
+        revoking.revoked = true;
+        try {
+            waits.remove(0).run();
+        } catch (RuntimeException escaped) {
+            throw new AssertionError("escaped the main thread: " + escaped);
+        }
+        assert revoking.alarmReads == 2;
+        plugin.stop();
+    }
+
+    static void kioskTimers() {
+        // A Timers-only setup over the screensaver: no entity followed, cards from getTimers, controls through controlTimer.
+        Host host = new Host();
+        LiveActivitiesPlugin plugin = new LiveActivitiesPlugin();
+        plugin.clock = Clock.fixed(T0, DENVER);
+        List<Runnable> waits = new ArrayList<>();
+        List<Long> delays = new ArrayList<>();
+        plugin.later = (task, millis) -> {
+            waits.add(task);
+            delays.add(millis);
+        };
+        Map<String, Object> switched = timersRow("entity", "sensor.washer", "values", rows(value("Progress", "sensor.washer_progress", "")),
+            "action", "script.pause_washer");
+        plugin.start(host, map("activities", rows(switched)));
+        assert host.subscriptions.contains("timers.state") && host.timersRead != null && host.entities().isEmpty() : host.subscriptions;
+        host.saverRead.onResult(true, true, null);
+        assert host.entities().isEmpty() && host.entityLog().isEmpty() : "no ha.entity. subscription for Timers: " + host.log;
+        assert host.status.equals("1 activity. 0 showing now. Waiting for Kiosk Satellite's timers.") : host.status;
+
+        // A failed read retries 1, 2, 4 seconds apart, and never reads as an older KS.
+        host.timersRead.onResult(false, null, "timeout");
+        assert delays.equals(Collections.singletonList(1_000L)) && !host.status.contains("2026.12.11") : delays + " " + host.status;
+        waits.remove(0).run();
+        assert host.timersReads == 2;
+        host.timersReadBusy = true;
+        host.timersRead.onResult(false, null, "failed");
+        waits.remove(0).run();
+        assert delays.equals(Arrays.asList(1_000L, 2_000L, 4_000L)) : delays;
+        host.timersReadBusy = false;
+        waits.remove(0).run();
+        assert host.timersReads == 3;
+        PluginHost.CommandCallback older = host.timersRead;
+        // Once an event has said, a retry still queued does not read again.
+        older.onResult(false, null, "timeout");
+        plugin.onEvent("ks.timers.state", timersPayload());
+        waits.remove(0).run();
+        assert host.timersReads == 3 && waits.isEmpty();
+        PluginHost.CommandCallback stale = host.timersRead;
+
+        // An event wins over the read still out.
+        plugin.onEvent("ks.timers.state", timersPayload(timer("t1", "Tea", 240, 300, true, false, "", MS + 240_000L),
+            timer("t2", "", 90, 600, false, false, "Kitchen", null)));
+        stale.onResult(true, timersPayload(), null);
+        assert board(plugin).cards.size() == 2 && board(plugin).cards.get(0).key.equals("Timers/t1") : "the older read lost";
+        assert host.status.equals("1 activity. 2 showing now.") : host.status;
+        assert waits.isEmpty();
+
+        // Pause, with the composite key: one controlTimer for that timer.
+        tap(plugin, "Timers/t1", "timerPause");
+        assert host.controls.size() == 1 && host.controls.get(0).equals(map("id", "t1", "action", "pause")) : host.controls;
+        assert "Sending pause…".equals(board(plugin).cards.get(0).note) && !board(plugin).cards.get(0).action("timerCancel").enabled;
+        tap(plugin, "Timers/t1", "timerCancel");
+        assert host.controls.size() == 1 : "one press at a time per card";
+        // The other card's buttons still work.
+        tap(plugin, "Timers/t2", "timerResume");
+        assert host.controls.size() == 2 && host.controls.get(1).equals(map("id", "t2", "action", "resume"));
+        host.controlReplies.get(0).onResult(true, null, null);
+        assert "Pause sent".equals(board(plugin).cards.get(0).note);
+        // A stale tap: a button drawn for another action, a timer KS no longer shows, or a key with no row.
+        plugin.press("Timers/t1", "timerPause", "controlTimer pause other");
+        plugin.press("Timers/gone", "timerPause", "controlTimer pause gone");
+        plugin.press("Nope/t1", "timerPause", "controlTimer pause t1");
+        assert host.controls.size() == 2;
+
+        // A settings change keeps the timer cards' entries; a timer that went takes its own with it.
+        plugin.configure(map("activities", rows(switched, activity("Custom", "sensor.extra"))));
+        assert "Sending resume…".equals(board(plugin).cards.get(1).note) : "kept across configure";
+        assert host.subscriptions.contains("timers.state") && host.count("show") == 1;
+        plugin.onEvent("ks.timers.state", timersPayload(timer("t1", "Tea", 200, 300, false, false, "", null)));
+        PluginHost.CommandCallback late = host.controlReplies.get(1);
+        late.onResult(false, null, "no such timer");
+        assert board(plugin).cards.size() == 1 && "Pause sent".equals(board(plugin).cards.get(0).note) : "t2's entry is gone";
+        plugin.onEvent("ks.timers.state", timersPayload(timer("t1", "Tea", 200, 300, false, false, "", null),
+            timer("t2", "", 90, 600, false, false, "Kitchen", null)));
+        assert board(plugin).cards.get(1).note == null : "no note left over from the timer that went";
+        plugin.onEvent("ks.timers.state", timersPayload(timer("t1", "Tea", 200, 300, false, false, "", null)));
+        plugin.onEvent("ks.timers.state", timersPayload(timer("t1", "Tea", 200, 300, true, false, "", MS + 200_000L)));
+        tap(plugin, "Timers/t1", "timerPause");
+        host.controlReplies.get(2).onResult(false, null, "timeout: no answer");
+        assert String.valueOf(board(plugin).cards.get(0).note).startsWith("No answer from Kiosk Satellite.") && board(plugin).cards.get(0).noteError;
+        // KS busy: nothing went out; the card says so.
+        host.controlBusy = true;
+        plugin.onEvent("ks.timers.state", timersPayload(timer("t1", "Tea", 0, 0, false, true, "", null)));
+        tap(plugin, "Timers/t1", "timerDismiss");
+        assert host.controls.size() == 3 && "Kiosk Satellite is busy. Try again.".equals(board(plugin).cards.get(0).note);
+        host.controlBusy = false;
+        tap(plugin, "Timers/t1", "timerDismiss");
+        assert host.controls.get(3).equals(map("id", "t1", "action", "dismiss"));
+        host.controlReplies.get(3).onResult(true, null, null);
+        assert "Dismiss sent".equals(board(plugin).cards.get(0).note);
+        plugin.onEvent("ks.timers.state", timersPayload());
+        plugin.onEvent("ks.timers.state", timersPayload(timer("t1", "Tea", 0, 0, false, true, "", null)));
+        assert board(plugin).cards.get(0).note == null : "the note went with its timer";
+        plugin.onEvent("ks.timers.state", timersPayload());
+        assert board(plugin).cards.isEmpty() && host.status.endsWith("No timers running.") : host.status;
+
+        // Hidden cards take no press: stale taps queued before the overlay went.
+        plugin.onEvent("ks.timers.state", timersPayload(timer("t3", "", 60, 60, true, false, "", MS + 60_000L)));
+        plugin.onEvent("ks.screensaver.state", map("active", false));
+        tap(plugin, "Timers/t3", "timerPause");
+        assert host.controls.size() == 4;
+
+        // Turning Timers off lets go of the event; a late event is ignored; back on reads afresh.
+        plugin.configure(map("activities", rows(activity("Custom", "sensor.extra"))));
+        assert !host.subscriptions.contains("timers.state") && host.log.contains("-timers.state");
+        plugin.onEvent("ks.timers.state", timersPayload(timer("t4", "", 60, 60, true, false, "", MS + 60_000L)));
+        plugin.configure(map("activities", rows(switched)));
+        assert host.subscriptions.contains("timers.state") && host.timersReads == 4 && board(plugin).cards.isEmpty() : "nothing kept";
+        // A read retry from before Timers went off and on again reads nothing: the new watch has its own read.
+        waits.clear();
+        host.timersRead.onResult(false, null, "timeout");
+        assert waits.size() == 1;
+        plugin.configure(map("activities", rows(activity("Custom", "sensor.extra"))));
+        plugin.configure(map("activities", rows(switched)));
+        assert host.timersReads == 5;
+        waits.remove(0).run();
+        assert host.timersReads == 5 && waits.isEmpty() : "the old retry read again";
+
+        // stop() does not unsubscribe: the host is revoked by then. A read answering after it changes nothing.
+        int unsubscribes = Collections.frequency(host.log, "-timers.state");
+        PluginHost.CommandCallback afterStop = host.timersRead;
+        plugin.stop();
+        afterStop.onResult(true, timersPayload(timer("t5", "", 60, 60, true, false, "", MS + 60_000L)), null);
+        assert Collections.frequency(host.log, "-timers.state") == unsubscribes && board(plugin).cards.isEmpty();
+
+        // start() again starts fresh: subscribes and reads once more, and a press left out at stop holds nothing back.
+        Host again = new Host();
+        plugin.start(again, map("activities", rows(switched)));
+        assert again.subscriptions.contains("timers.state") && again.timersReads == 1;
+        again.saverRead.onResult(true, true, null);
+        plugin.onEvent("ks.timers.state", timersPayload(timer("t6", "", 60, 60, true, false, "", MS + 60_000L)));
+        tap(plugin, "Timers/t6", "timerPause");
+        assert again.controls.size() == 1;
+        plugin.stop();
+        Host third = new Host();
+        plugin.start(third, map("activities", rows(switched)));
+        third.saverRead.onResult(true, true, null);
+        plugin.onEvent("ks.timers.state", timersPayload(timer("t6", "", 60, 60, true, false, "", MS + 60_000L)));
+        assert board(plugin).cards.get(0).action("timerPause").enabled && board(plugin).cards.get(0).note == null : "pending from the last session";
+        assert third.log.indexOf("show") == 0 : "shown starts over: the new host gets the overlay, and no hide first: " + third.log;
+        tap(plugin, "Timers/t6", "timerPause");
+        assert third.controls.size() == 1;
+        plugin.stop();
+
+        // Older KS: the refused subscription is the only sign. A non-fatal note; the counts stay.
+        Host old = new Host();
+        old.timersOlder = true;
+        LiveActivitiesPlugin oldPlugin = new LiveActivitiesPlugin();
+        oldPlugin.later = (task, millis) -> waits.add(task);
+        oldPlugin.start(old, map("activities", rows(timersRow(), activity("Custom", "sensor.extra"))));
+        old.saverRead.onResult(true, true, null);
+        assert !old.statusError && old.status.equals("2 activities. 0 showing now. Timers need Kiosk Satellite 2026.12.11 or later.") : old.status;
+        assert old.timersRead == null && waits.isEmpty();
+        oldPlugin.stop();
+
+        // A busy subscribe is tried again later, not taken as an older KS.
+        Host busy = new Host();
+        busy.timersBusy = true;
+        LiveActivitiesPlugin busyPlugin = new LiveActivitiesPlugin();
+        delays.clear();
+        busyPlugin.later = (task, millis) -> {
+            waits.add(task);
+            delays.add(millis);
+        };
+        busyPlugin.start(busy, map("activities", rows(timersRow())));
+        assert waits.size() == 1 && delays.get(0) == 1_000L && busy.timersRead == null;
+        busyPlugin.configure(map("activities", rows(timersRow()), "maxCards", 2));
+        assert waits.size() == 1 : "configure does not stack another subscribe retry";
+        // Timers off and on again while that retry waits: on subscribes at once, and the old retry does nothing.
+        busy.timersBusy = false;
+        busyPlugin.configure(map("activities", rows(activity("Custom", "sensor.extra"))));
+        busyPlugin.configure(map("activities", rows(timersRow())));
+        assert busy.subscriptions.contains("timers.state") && busy.timersReads == 1 : "back on waits for the old retry";
+        waits.remove(0).run();
+        assert busy.timersReads == 1 : "the old retry is a no-op";
+        busyPlugin.stop();
+
+        // Timers only with Show over the dashboard: nothing waits on Home Assistant, and no Show condition is claimed.
+        Host dash = new Host();
+        LiveActivitiesPlugin dashPlugin = new LiveActivitiesPlugin();
+        dashPlugin.start(dash, map("activities", rows(timersRow()), "dashboard", true));
+        dash.saverRead.onResult(true, false, null);
+        assert dash.status.equals("1 activity. Waiting for Kiosk Satellite's timers.") : dash.status;
+        dash.timersRead.onResult(true, timersPayload(), null);
+        assert dash.status.equals("1 activity. No timers running.") && !dash.log.contains("show") : dash.status;
+        dashPlugin.onEvent("ks.timers.state", timersPayload(timer("d1", "", 60, 60, true, false, "", MS + 60_000L)));
+        assert dash.log.contains("show") && !dash.spec.onTop() && dash.status.equals("1 activity. 1 showing now.") : dash.status;
+        dashPlugin.stop();
+        // And without it, the cards wait for the screensaver.
+        Host saver = new Host();
+        LiveActivitiesPlugin saverPlugin = new LiveActivitiesPlugin();
+        saverPlugin.start(saver, map("activities", rows(timersRow())));
+        saver.saverRead.onResult(true, false, null);
+        saver.timersRead.onResult(true, timersPayload(timer("s1", "", 60, 60, true, false, "", MS + 60_000L)), null);
+        assert !saver.log.contains("show") && saver.status.equals("1 activity. They show with the screensaver.") : saver.status;
+        saverPlugin.stop();
     }
 }

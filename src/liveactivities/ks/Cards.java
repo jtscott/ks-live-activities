@@ -84,29 +84,57 @@ final class Cards {
         }
     }
 
-    /** Text, or a time Home Assistant gave that counts down on the card. */
+    /**
+     * Text, or a time Home Assistant gave that counts down on the card in minutes, or a running timer's end that counts
+     * down in seconds. The overlay updates a seconds countdown in place each second.
+     */
     static final class Value {
         final String text;
         final Instant until;
+        final boolean seconds;
 
-        private Value(String text, Instant until) {
+        private Value(String text, Instant until, boolean seconds) {
             this.text = text;
             this.until = until;
+            this.seconds = seconds;
         }
 
-        static Value text(String text) { return new Value(text, null); }
-        static Value until(Instant until) { return new Value(null, until); }
+        static Value text(String text) { return new Value(text, null, false); }
+        static Value until(Instant until) { return new Value(null, until, false); }
+        static Value countdown(Instant endsAt) { return new Value(null, endsAt, true); }
 
         String format(ZonedDateTime now, Locale locale) {
-            return until == null ? text : remaining(until, now, locale);
+            if (until == null) return text;
+            if (!seconds) return remaining(until, now, locale);
+            long ms = until.toEpochMilli() - now.toInstant().toEpochMilli();
+            return clock(ms <= 0 ? 0 : (ms + 999) / 1000);
         }
 
-        @Override public boolean equals(Object other) {
-            return other instanceof Value && Arrays.asList(text, until).equals(Arrays.asList(((Value) other).text, ((Value) other).until));
-        }
+        private List<Object> parts() { return Arrays.<Object>asList(text, until, seconds); }
+        @Override public boolean equals(Object other) { return other instanceof Value && parts().equals(((Value) other).parts()); }
+        @Override public int hashCode() { return parts().hashCode(); }
+        @Override public String toString() { return until == null ? text : (seconds ? "ends " : "until ") + until; }
+    }
 
-        @Override public int hashCode() { return Arrays.asList(text, until).hashCode(); }
-        @Override public String toString() { return until == null ? text : "until " + until; }
+    /** One of the timers KS shows, from getTimers or timers.state. */
+    static final class Timer {
+        final String id, name, origin;
+        /** Seconds, as of the reply or event. */
+        final long remaining, duration;
+        final boolean active, finished;
+        /** Epoch ms on this kiosk's clock, or null while paused or ringing. */
+        final Long endsAt;
+
+        Timer(String id, String name, long remaining, long duration, boolean active, boolean finished, String origin, Long endsAt) {
+            this.id = id;
+            this.name = name;
+            this.remaining = remaining;
+            this.duration = duration;
+            this.active = active;
+            this.finished = finished;
+            this.origin = origin;
+            this.endsAt = endsAt;
+        }
     }
 
     static final class Action {
@@ -163,6 +191,7 @@ final class Cards {
         final String key;
         /** The top-left label, such as Home Assistant or LG ThinQ. Empty shows the icon alone. */
         final String heading;
+        final String headingIcon;
         final String title;
         final String icon;
         /** Live, Connecting, Reconnecting or Unavailable. */
@@ -176,6 +205,9 @@ final class Cards {
         final Value secondary;
         /** 0 to 1, or null when there is no known progress, so no bar shows. */
         final Double progress;
+        /** A running timer's end in epoch ms and its length in ms (above 0), so the bar fills as it is drawn; else null. */
+        final Long progressEndsAt;
+        final long progressDuration;
         final Value current, target;
         final String currentLabel, targetLabel;
         /** What a climate entity is doing, such as Heating, or null. */
@@ -186,11 +218,13 @@ final class Cards {
         /** When the note goes, in epoch ms, or 0 to keep it. */
         final long noteUntil;
 
-        Card(String key, String heading, String title, String icon, String connection, Value status, String layout, Value primary,
-                String secondaryLabel, Value secondary, Double progress, Value current, Value target, String currentLabel,
-                String targetLabel, String operating, List<Action> actions, String note, boolean noteError, long noteUntil) {
+        Card(String key, String heading, String headingIcon, String title, String icon, String connection, Value status, String layout,
+                Value primary, String secondaryLabel, Value secondary, Double progress, Long progressEndsAt, long progressDuration,
+                Value current, Value target, String currentLabel, String targetLabel, String operating, List<Action> actions, String note,
+                boolean noteError, long noteUntil) {
             this.key = key;
             this.heading = heading;
+            this.headingIcon = headingIcon;
             this.title = title;
             this.icon = icon;
             this.connection = connection;
@@ -200,6 +234,8 @@ final class Cards {
             this.secondaryLabel = secondaryLabel;
             this.secondary = secondary;
             this.progress = progress;
+            this.progressEndsAt = progressEndsAt;
+            this.progressDuration = progressDuration;
             this.current = current;
             this.target = target;
             this.currentLabel = currentLabel;
@@ -213,14 +249,20 @@ final class Cards {
 
         boolean live() { return LIVE.equals(connection); }
 
+        /** The bar's fill at [nowMs], 0 to 1, or null for no bar. A running timer's moves; any other is fixed. */
+        Double progressAt(long nowMs) {
+            if (progressEndsAt == null) return progress;
+            return Math.max(0, Math.min(1, 1 - (progressEndsAt - nowMs) / (double) progressDuration));
+        }
+
         Action action(String id) {
             for (Action action : actions) if (action.id.equals(id)) return action;
             return null;
         }
 
         private List<Object> parts() {
-            return Arrays.<Object>asList(key, heading, title, icon, connection, status, layout, primary, secondaryLabel, secondary, progress,
-                current, target, currentLabel, targetLabel, operating, actions, note, noteError, noteUntil);
+            return Arrays.<Object>asList(key, heading, headingIcon, title, icon, connection, status, layout, primary, secondaryLabel, secondary,
+                progress, progressEndsAt, progressDuration, current, target, currentLabel, targetLabel, operating, actions, note, noteError, noteUntil);
         }
 
         @Override public boolean equals(Object other) { return other instanceof Card && parts().equals(((Card) other).parts()); }
@@ -421,8 +463,90 @@ final class Cards {
             noteError = feedback.error;
             noteUntil = feedback.until.toEpochMilli();
         }
-        return new Card(a.key, heading, title, icon, connection, status, layout, primary, secondaryBinding == null ? "" : secondaryBinding.label,
-            secondary, progress, current, targetValue, currentLabel, targetLabel, operating, actions, note, noteError, noteUntil);
+        return new Card(a.key, heading, "mdi:home-assistant", title, icon, connection, status, layout, primary,
+            secondaryBinding == null ? "" : secondaryBinding.label, secondary, progress, null, 0, current, targetValue, currentLabel, targetLabel, operating, actions, note, noteError, noteUntil);
+    }
+
+    /** The timers in a getTimers reply or timers.state event, in KS's order, ringing first. Entries without an ID drop out. */
+    static List<Timer> timers(Map<?, ?> data) {
+        List<Timer> out = new ArrayList<>();
+        Object list = data.get("timers");
+        if (!(list instanceof List)) return out;
+        Object now = data.get("now");
+        for (Object item : (List<?>) list) {
+            if (!(item instanceof Map)) continue;
+            Map<?, ?> t = (Map<?, ?>) item;
+            if (!(t.get("id") instanceof String) || ((String) t.get("id")).isEmpty()) continue;
+            Object ends = t.get("endsAt");
+            long remaining = Math.max(0, whole(t.get("remaining")));
+            boolean active = Boolean.TRUE.equals(t.get("active")), finished = Boolean.TRUE.equals(t.get("finished"));
+            Long endsAt = ends instanceof Number ? ((Number) ends).longValue() : null;
+            // A running timer without its end still counts down, from the reply's own clock.
+            if (endsAt == null && active && !finished && now instanceof Number) endsAt = ((Number) now).longValue() + remaining * 1000;
+            out.add(new Timer((String) t.get("id"), string(t.get("name"), ""), remaining, Math.max(0, whole(t.get("duration"))), active,
+                finished, string(t.get("origin"), ""), endsAt));
+        }
+        return out;
+    }
+
+    /**
+     * A timer's card, keyed [row]/[id]. Running counts down from endsAt, which is on this kiosk's clock, with a bar that
+     * fills as it is drawn; paused shows the time left and a fixed bar; ringing says Done, with no bar.
+     */
+    static Card timerCard(Settings.Activity a, Timer t, Pending pending, Feedback feedback, ZonedDateTime now) {
+        boolean running = !t.finished && t.active && t.endsAt != null;
+        String status = t.finished ? "Ringing" : running ? "Running" : "Paused";
+        Value primary = t.finished ? Value.text("Done") : running ? Value.countdown(Instant.ofEpochMilli(t.endsAt)) : Value.text(clock(t.remaining));
+        Double progress = null;
+        Long endsAt = null;
+        if (!t.finished && t.duration > 0) {
+            if (running) endsAt = t.endsAt;
+            else progress = Math.max(0, Math.min(1, 1 - t.remaining / (double) t.duration));
+        }
+        List<Action> actions = new ArrayList<>();
+        boolean ready = pending == null;
+        if (a.controls) {
+            if (t.finished) {
+                actions.add(timerAction("timerDismiss", "Dismiss", "mdi:bell-off-outline", ready, t));
+            } else {
+                actions.add(running ? timerAction("timerPause", "Pause", "mdi:pause", ready, t) : timerAction("timerResume", "Resume", "mdi:play", ready, t));
+                actions.add(timerAction("timerCancel", "Cancel", "mdi:close", ready, t));
+            }
+        }
+        String note = null;
+        boolean noteError = false;
+        long noteUntil = 0;
+        if (pending != null) {
+            note = "Sending " + pending.label + "…";
+        } else if (feedback != null && feedback.until.isAfter(now.toInstant())) {
+            note = feedback.text;
+            noteError = feedback.error;
+            noteUntil = feedback.until.toEpochMilli();
+        }
+        return new Card(a.key + "/" + t.id, t.origin.isEmpty() ? "Kiosk Satellite" : t.origin, "mdi:timer-outline",
+            t.name.isEmpty() ? "Timer" : t.name, t.finished ? "mdi:timer-alert-outline" : "mdi:timer-outline", LIVE, Value.text(status),
+            Settings.PROGRESS, primary, "", null, progress, endsAt, t.duration * 1000, null, null, "Current", "Target", null, actions, note,
+            noteError, noteUntil);
+    }
+
+    /** What controlTimer is asked to do for one of a timer card's actions: pause, resume, cancel or dismiss. */
+    static String timerCommand(String actionId) {
+        return actionId.substring("timer".length()).toLowerCase(Locale.ROOT);
+    }
+
+    private static Action timerAction(String id, String label, String icon, boolean ready, Timer t) {
+        return new Action(id, label, icon, ready, "controlTimer " + timerCommand(id) + " " + t.id);
+    }
+
+    /** "4:05" or "1:02:03". */
+    static String clock(long seconds) {
+        long s = Math.max(0, seconds);
+        return s >= 3600 ? String.format(Locale.ROOT, "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
+            : String.format(Locale.ROOT, "%d:%02d", s / 60, s % 60);
+    }
+
+    private static long whole(Object value) {
+        return value instanceof Number ? ((Number) value).longValue() : 0;
     }
 
     /** Automatic: current and target for climate, a bar when a progress value is set, otherwise status. */

@@ -21,6 +21,8 @@ final class Settings {
     static final int MAX_ENTITIES = 16;
 
     static final String APPLIANCE = "Appliance", VACUUM = "Vacuum", CLIMATE = "Climate", CUSTOM = "Custom";
+    /** One card per timer the kiosk shows, from KS itself rather than Home Assistant. */
+    static final String TIMERS = "Timers";
     static final String AUTOMATIC = "Automatic", STATUS = "Status", PROGRESS = "Progress", CURRENT_TARGET = "Current/target";
     /** What a Values row shows. */
     static final String SHOW_STATUS = "Status", PRIMARY = "Primary value", SECONDARY = "Secondary value",
@@ -125,7 +127,7 @@ final class Settings {
         final String whenEntity;
         /** Lowercase, so "Run" in the setting matches "run" from Home Assistant. */
         final Set<String> whenStates;
-        /** Climate: Cooler and Warmer. */
+        /** Climate: Cooler and Warmer. Timers: Pause, Resume, Cancel and Dismiss. */
         final boolean controls;
         /** Vacuum: the controls picked, in their order, each once. */
         final List<String> vacuumControls;
@@ -135,7 +137,9 @@ final class Settings {
 
         Activity(String key, Map<?, ?> row) {
             this.key = key;
-            type = choice(row.get("type"), CUSTOM, APPLIANCE, VACUUM, CLIMATE, CUSTOM);
+            type = type(row);
+            // Timers hide every other field, and hidden fields keep their saved values: read only the ones that apply.
+            if (TIMERS.equals(type)) row = timersRow(row);
             entity = string(row.get("entity"), "");
             enabled = flag(row.get("enabled"), true);
             title = string(row.get("title"), "");
@@ -150,7 +154,7 @@ final class Settings {
             }
             whenStates = Collections.unmodifiableSet(states);
             boolean ownControls = VACUUM.equals(type) || CLIMATE.equals(type);
-            controls = CLIMATE.equals(type) && flag(row.get("controls"), false);
+            controls = (CLIMATE.equals(type) || TIMERS.equals(type)) && flag(row.get("controls"), false);
             vacuumControls = VACUUM.equals(type) ? vacuumControls(row.get("vacuumControls")) : Collections.<String>emptyList();
             action = ownControls ? "" : string(row.get("action"), "");
             actionLabel = string(row.get("actionLabel"), "");
@@ -159,6 +163,7 @@ final class Settings {
         /** Every entity the card reads, the source first. The action entity is only called, never read. */
         Set<String> entities() {
             Set<String> out = new LinkedHashSet<>();
+            if (TIMERS.equals(type)) return out; // KS's own timers: no entity, and none of the 16
             out.add(entity);
             for (Binding binding : values.values()) out.add(binding.entity);
             if (!ALWAYS.equals(showWhen)) out.add(whenEntity);
@@ -175,6 +180,8 @@ final class Settings {
     final List<Activity> followed;
     /** The entities the followed activities read, in first-use order. */
     final Set<String> entities;
+    /** The followed Timers activity, the first enabled one, or null. */
+    final Activity timers;
     /** Setup mistakes for the plugin's status, such as a vacuum card on a sensor. */
     final List<String> problems;
     final int maxCards;
@@ -200,8 +207,9 @@ final class Settings {
                 if (!(row instanceof Map)) continue;
                 Map<?, ?> r = (Map<?, ?>) row;
                 String entity = string(r.get("entity"), "");
-                if (entity.indexOf('.') <= 0) continue; // KS requires one; nothing to read without it
-                String base = choice(r.get("type"), CUSTOM, APPLIANCE, VACUUM, CLIMATE, CUSTOM) + ":" + entity;
+                boolean timers = TIMERS.equals(type(r));
+                if (!timers && entity.indexOf('.') <= 0) continue; // KS requires one; nothing to read without it
+                String base = timers ? TIMERS : type(r) + ":" + entity;
                 int n = seen.containsKey(base) ? seen.get(base) + 1 : 0;
                 seen.put(base, n);
                 all.add(new Activity(n == 0 ? base : base + "#" + n, r));
@@ -211,8 +219,13 @@ final class Settings {
         List<Activity> fit = new ArrayList<>();
         Set<String> used = new LinkedHashSet<>();
         List<String> issues = new ArrayList<>();
+        Activity timerRow = null;
         for (Activity activity : all) {
             if (!activity.enabled) continue;
+            if (TIMERS.equals(activity.type) && timerRow != null) {
+                issues.add("A second Timers activity is left out: the first one already shows every timer.");
+                continue;
+            }
             Set<String> next = new LinkedHashSet<>(used);
             next.addAll(activity.entities());
             if (next.size() > MAX_ENTITIES) {
@@ -222,9 +235,11 @@ final class Settings {
             }
             used = next;
             fit.add(activity);
+            if (TIMERS.equals(activity.type)) timerRow = activity;
             issues.addAll(problems(activity));
         }
         followed = Collections.unmodifiableList(fit);
+        timers = timerRow;
         entities = Collections.unmodifiableSet(used);
         problems = Collections.unmodifiableList(issues);
         maxCards = number(values.get("maxCards"), 3, 1, 6);
@@ -249,7 +264,7 @@ final class Settings {
     /** Each followed card's own entity: the ones whose integration the Integration heading names. */
     Set<String> sources() {
         Set<String> out = new LinkedHashSet<>();
-        for (Activity activity : followed) out.add(activity.entity);
+        for (Activity activity : followed) if (!activity.entity.isEmpty()) out.add(activity.entity);
         return out;
     }
 
@@ -278,6 +293,7 @@ final class Settings {
     }
 
     static String name(Activity a) {
+        if (TIMERS.equals(a.type)) return TIMERS;
         return a.title.isEmpty() ? a.entity : a.title;
     }
 
@@ -342,6 +358,17 @@ final class Settings {
                 string(r.get("unit"), ""), decimal(r.get("min"), 0), decimal(r.get("max"), 100)));
         }
         return Collections.unmodifiableMap(out);
+    }
+
+    private static String type(Map<?, ?> row) {
+        return choice(row.get("type"), CUSTOM, APPLIANCE, VACUUM, CLIMATE, TIMERS, CUSTOM);
+    }
+
+    /** A Timers row's own fields: the stale entity, values and action of a row switched from another type drop out. */
+    private static Map<String, Object> timersRow(Map<?, ?> row) {
+        Map<String, Object> out = new HashMap<>();
+        for (String key : new String[] {"type", "enabled", "controls"}) out.put(key, row.get(key));
+        return out;
     }
 
     private static String choice(Object value, String fallback, String... options) {

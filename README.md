@@ -2,7 +2,7 @@
 
 ![A washer card on a Portal: the Home-Assistant source and a green Live label on top, the washer icon with Washer and Running on the left, 48m left and Cycle 53m on the right, and a progress bar along the bottom](docs/screenshot.png) ![A vacuum card on a Portal: the Home Assistant heading and a green Live label on top, Upstairs Vacuum and Cleaning on the left, Library and Battery 90% on the right, a progress bar, and Stop, Dock and Locate buttons along the bottom](docs/screenshot-vacuum.png)
 
-A [Kiosk Satellite](https://github.com/jxlarrea/kiosk-satellite) plugin that shows Home Assistant activities as native cards over the screensaver, Immich photos included. Use it for a dishwasher or washer cycle, a robot vacuum, a thermostat, EV charging, solar production, someone's travel time or any other entity.
+A [Kiosk Satellite](https://github.com/jxlarrea/kiosk-satellite) plugin that shows Home Assistant activities as native cards over the screensaver, Immich photos included. Use it for a dishwasher or washer cycle, a robot vacuum, a thermostat, EV charging, solar production, someone's travel time or any other entity, and for the kiosk's own timers.
 
 Home Assistant owns the state and every calculation. The plugin shows the entities and attributes you pick. It does not detect appliances, predict arrival times or run automations.
 
@@ -47,8 +47,9 @@ If this plugin is useful to you, you can support its development here:
 | The Clock screensaver's Night colors (`screensaver.appearance`) | 2026.11.1 |
 | Whether Now Playing is on screen (`nowPlaying` in `screensaver.appearance`) | 2026.11.10 |
 | Taps on the cards that leave the screensaver up; before, a tap on a card or its buttons dismissed the screensaver and the cards with it | 2026.11.12 |
+| The kiosk's timers for a **Timers** activity (`timers.state`, `getTimers`, and `controlTimer` with `host.control`) | 2026.12.11 |
 
-The minimum is 2026.11.12. Automatic hiding during sunrise and ringing is available on 2026.11.30 and later.
+The minimum is 2026.11.12. Automatic hiding during sunrise and ringing is available on 2026.11.30 and later. On a release before 2026.12.11 a Timers activity shows no cards, and the plugin's status says it needs 2026.12.11; the other activities work as before.
 
 The manifest sets `minAppVersion`, so Kiosk Satellite 2026.10.40 and later refuse to install or update the plugin on an older release and name both versions; 2026.10.39 and older ignore the field. X, Y, Empty at and Full at are typed number fields from 2026.10.35 and sliders before. Material Design Icons with a number in their name, such as `mdi:battery-80`, draw from 2026.10.35. Kiosk Satellite must have its Home Assistant URL and token set.
 
@@ -68,13 +69,14 @@ adb shell 'getprop ro.product.device; getprop ro.build.version.release; getprop 
 
 - **It follows only what the cards read, and only while they can show.** When the screensaver or the preview starts, the plugin subscribes to the entities its activities use through Kiosk Satellite's own Home Assistant connection. Kiosk Satellite sends each one's state at once and then every change, attribute changes included. When both end, the plugin lets go of all of them. An idle kiosk follows nothing, unless **Show over the dashboard** is on: then the entities stay followed while it is on, even when no card shows.
 - **Changing settings touches Home Assistant only when the entities change.** A new title, icon, layout, heading, color, position or size redraws the cards. The one exception is the Integration heading, which reads each card entity's integration once and keeps it. Adding or removing an entity subscribes or unsubscribes just that one. Each change restarts Kiosk Satellite's shared entity connection, so the plugin makes them in one batch.
-- **16 entities in all.** Kiosk Satellite follows at most 16 entities for one plugin. Activities count in list order, and one that would pass 16 is left out whole and named in the plugin's status.
-- **One overlay, updated in place.** The cards are one native overlay drawn with `onTop(true)`, so they sit over the screensaver. Over the dashboard it is drawn in the dashboard's plane instead, under Kiosk Satellite's pages and menu. Kiosk Satellite builds an overlay's view slowly on low-power panels, so the cards change inside it instead of replacing it. While a finger is on the cards, updates wait and are drawn when it lifts, so a value changing mid-tap never cancels the tap. Back leaves the overlay alone.
+- **16 entities in all.** Kiosk Satellite follows at most 16 entities for one plugin. Activities count in list order, and one that would pass 16 is left out whole and named in the plugin's status. A Timers activity reads no entity and does not count.
+- **Timers come from Kiosk Satellite itself.** While a Timers activity is on, the plugin follows `timers.state` and reads `getTimers` once, whether or not the cards show, since that touches no Home Assistant connection. A failed read is tried again after 1, 2, 4 and up to 30 seconds. A running timer counts down each second from the end time Kiosk Satellite gives, on the kiosk's own clock; only its countdown and bar change in place, so a tap is never lost to it.
+- **One overlay, updated in place.** The cards are one native overlay drawn with `onTop(true)`, so they sit over the screensaver. Over the dashboard it is drawn in the dashboard's plane instead, under Kiosk Satellite's pages, views and Quick Controls (the menu on releases before 2026.12.27). Kiosk Satellite builds an overlay's view slowly on low-power panels, so the cards change inside it instead of replacing it. While a finger is on the cards, updates wait and are drawn when it lifts, so a value changing mid-tap never cancels the tap. Back leaves the overlay alone.
 - **Taps.** Tap a card button to use it or **+N more** to see additional cards. Taps outside the stack follow KS’s screensaver dismissal settings. With **Only chosen people dismiss it** enabled, an outside tap leaves the screensaver up.
 
 ### What a card shows
 
-- **Top left:** the Home Assistant icon and the **Heading**: `Home Assistant` by default, or the integration, the entity's name or your own text.
+- **Top left:** the Home Assistant icon and the **Heading**: `Home Assistant` by default, or the integration, the entity's name or your own text. A timer card shows a timer icon and `Kiosk Satellite`, or the name of the kiosk that shares the timer, whatever **Heading** says.
 - **Top right:** the connection, from what Kiosk Satellite reports for the card's entities:
   - **Live**: Home Assistant is connected and reporting. A paused appliance is still Live, and a sensor that has not changed in hours is still Live.
   - **Connecting**: the first state has not arrived yet.
@@ -93,14 +95,14 @@ Cards keep the order of the list and never rearrange themselves by value. **Maxi
 
 | Field | Notes |
 | --- | --- |
-| Type | **Appliance**, **Vacuum**, **Climate** or **Custom**. A starting point, see below |
+| Type | **Appliance**, **Vacuum**, **Climate**, **Custom** or **Timers**. A starting point, see below. Timers hides every field but Enabled and Controls |
 | Entity | The main entity. Its state is the status unless **Values** sets one. This picker, and those for value, condition and action entities, list hidden entities too, so a sensor hidden from dashboards can still drive a card |
 | Enabled | Off keeps the activity but shows and follows nothing for it |
 | Title, Icon | Empty uses the entity's name and icon, then the type's icon |
 | Layout | **Automatic**, **Status**, **Progress** or **Current/target**. Automatic picks Current/target for Climate, Progress when a Progress value is set, otherwise Status |
 | Values | Up to 6 rows. Each shows one entity's state or one of its attributes as the **Primary value**, **Secondary value** (with a **Label**), **Progress** (with **Empty at** and **Full at**), **Status**, **Current** or **Target**. An empty entity reads the activity's own. **Unit** names the unit of an attribute; a state brings its own |
 | Show | **Always**, **When state is** or **When state is not**, with a **Condition entity** (empty: the activity's entity) and its **States**, comma separated, as Developer Tools > States shows them. `unknown` and `unavailable` show a card only when listed under When state is; When state is not always hides them, so `When state is not: off` hides a card whose entity drops out. A card whose condition entity has not reported yet stays hidden |
-| Controls | Vacuum: a list of the buttons to show, in your order. Climate: a switch for Cooler and Warmer. See [Controls](#controls) |
+| Controls | Vacuum: a list of the buttons to show, in your order. Climate: a switch for Cooler and Warmer. Timers: a switch for the timer buttons. See [Controls](#controls) |
 | Action, Action label | Appliance and Custom. A `script`, `button` or `input_button` the card can run |
 
 The types:
@@ -109,6 +111,7 @@ The types:
 - **Vacuum:** the vacuum's state as its status (Cleaning, Paused, Docked, Returning). Home Assistant no longer puts the battery on the vacuum, so add its battery sensor as a Secondary value labelled Battery.
 - **Climate:** current temperature and target from the thermostat's attributes, the HVAC mode under the title (`Heat mode`) and its action (`Heating`, `Idle`) between the values. A heat/cool range shows as `20.0° – 24.0°`.
 - **Custom:** any entity, with whatever Values you give it.
+- **Timers:** one card per timer the kiosk shows, its own voice timers and the ones other kiosks share with it under **Settings > Timers**, ringing ones first, in Kiosk Satellite's order. The title is the timer's name, or `Timer`. The status is `Running`, `Paused` or `Ringing`; on the right, a running timer counts down (`4:05`, `1:02:03`), a paused one shows the time left and a ringing one says `Done`. The bar fills as the timer runs and is left out while it rings. Timer cards count toward **Maximum cards**. Only the first Timers activity is used; a second is left out and named in the plugin's status. The status adds `Waiting for Kiosk Satellite's timers.` until the first answer and `No timers running.` when there are none.
 
 ### Controls
 
@@ -123,6 +126,7 @@ Each press sends one Home Assistant call. Nothing is sent again on its own, also
 
   With no Controls rows, or none the vacuum supports, the card has no buttons.
 - **Climate:** **Cooler** and **Warmer** move the target one step, within `min_temp` and `max_temp`, if the thermostat supports a target temperature and is not off. The step is the thermostat's `target_temp_step`, or Home Assistant's default for its unit system: 0.5 °C or 1 °F, read once with `get_config`. A second step builds on the target still on its way. Ranges are not adjustable in this version.
+- **Timers:** with **Controls** on, **Pause** and **Cancel** while a timer runs, **Resume** and **Cancel** while it is paused, and **Dismiss** while it rings. Each sends one `controlTimer` to Kiosk Satellite, which changes a shared timer on the kiosk that owns it. A timeout says "No answer from Kiosk Satellite", and a timer that went in the meantime takes its buttons and notes with it.
 - **Appliance and Custom:** one button that runs the **Action**: `script.turn_on`, which returns at once, or `button.press`. Not every appliance can pause or stop from Home Assistant; offer what yours can through a script or button.
 
 ## Examples
@@ -187,7 +191,7 @@ The Live, Reconnecting and Unavailable colors, and the color of error notes, alw
 
 **At night** the cards follow the Clock screensaver. While it shows its Night colors, every card takes them in place of Theme or Custom colors: the night text color for titles, values, icons, buttons, the Live label and the progress bar, softened for secondary text, outlines and the controls, on the Flip style's card color or the night background. Background opacity and Buttons stay as set. The day colors come back when night ends. If the Clock's **Hide widgets and At a Glance** clears its face at night, or the screen is blanked (Night mode's black screen-off, or the screen-off timer), the cards hide too and, unless **Show over the dashboard** is on, stop following their entities until the widgets or the screen come back; **Show preview** still shows them. Status dots, the Reconnecting and Unavailable labels and error notes keep their meaning colors.
 
-**Over the dashboard.** With **Show over the dashboard** on, the cards also show while the screensaver is off, for a kiosk that rarely runs one. Only cards whose Show condition is met appear, so set **Show** to a state such as running for each activity; with none showing, nothing is drawn and nothing takes taps. The cards sit over the dashboard but under Kiosk Satellite's own pages, the menu and Now Playing, and move over the screensaver when it starts. Their entities stay followed while the setting is on, also while the cards hide at night, for Now Playing or for an alarm, so leaving the screensaver never drops and reloads them. Night colors stay on the screensaver; over the dashboard the cards keep their day colors. An expanded `+N more` list closes by itself once cards leave and the rest fit. **Show preview** still shows every card, on top.
+**Over the dashboard.** With **Show over the dashboard** on, the cards also show while the screensaver is off, for a kiosk that rarely runs one. Only cards whose Show condition is met appear, so set **Show** to a state such as running for each activity; with none showing, nothing is drawn and nothing takes taps. The cards sit over the dashboard but under Kiosk Satellite's own pages and views, Quick Controls (the menu on releases before 2026.12.27) and Now Playing, and move over the screensaver when it starts. Their entities stay followed while the setting is on, also while the cards hide at night, for Now Playing or for an alarm, so leaving the screensaver never drops and reloads them. Night colors stay on the screensaver; over the dashboard the cards keep their day colors. An expanded `+N more` list closes by itself once cards leave and the rest fit. **Show preview** still shows every card, on top.
 
 **During Now Playing** the cards hide while the player is on screen over the screensaver, whether it fills the screen or shares it with the screensaver, and paused or not, so they never cover its controls. Unless **Show over the dashboard** is on, they stop following their entities until the player leaves; music playing with no player on screen does not hide them. **Show preview** still shows them.
 
@@ -211,7 +215,7 @@ The plugin's settings travel with Kiosk Satellite's own plugin and settings sync
 
 ## Data and privacy
 
-The plugin reads the alarm phase locally from KS. It uses the existing KS connection and account for Home Assistant. It subscribes to the entities its activities read while the cards can show. It calls `get_config` once per showing for a thermostat without its own step, and a service only when someone presses a card's button. With the Integration heading it reads the card entities' registry entries (`config/entity_registry/get_entries`) and each of their integrations' manifests (`manifest/get`) once, one call at a time, for their names. It makes no network connections of its own, stores nothing outside Kiosk Satellite's plugin settings and logs no entity data.
+The plugin reads the alarm phase and, for a Timers activity, the kiosk's timers locally from KS. It declares `host.control` only for the timer buttons, which send `controlTimer` when someone presses one. It uses the existing KS connection and account for Home Assistant. It subscribes to the entities its activities read while the cards can show. It calls `get_config` once per showing for a thermostat without its own step, and a service only when someone presses a card's button. With the Integration heading it reads the card entities' registry entries (`config/entity_registry/get_entries`) and each of their integrations' manifests (`manifest/get`) once, one call at a time, for their names. It makes no network connections of its own, stores nothing outside Kiosk Satellite's plugin settings and logs no entity data.
 
 ## Known limitations
 
@@ -228,7 +232,7 @@ The plugin reads the alarm phase locally from KS. It uses the existing KS connec
 
 ## Credits
 
-- [Kiosk Satellite](https://github.com/jxlarrea/kiosk-satellite) by Javier Larrea, whose [plugin SDK and tools](https://github.com/jxlarrea/kiosk-satellite-plugins) (Apache-2.0) are in `sdk/` and `tools/`, taken from that repository on 2026-10-26 and last refreshed on 2026-12-06. `tools/community_plugins.py` adds one change: it checks each DEX file's declared size and reads at most the 4 MB limit, so a small compressed JAR cannot expand in memory before it is refused, and it refuses a forged size or broken data as an invalid JAR.
+- [Kiosk Satellite](https://github.com/jxlarrea/kiosk-satellite) by Javier Larrea, whose [plugin SDK and tools](https://github.com/jxlarrea/kiosk-satellite-plugins) (Apache-2.0) are in `sdk/` and `tools/`, taken from that repository on 2026-10-26 and last refreshed on 2026-12-20. `tools/community_plugins.py` adds one change: it checks each DEX file's declared size and reads at most the 4 MB limit, so a small compressed JAR cannot expand in memory before it is refused, and it refuses a forged size or broken data as an invalid JAR.
 
 ## Development
 
@@ -242,6 +246,13 @@ python3 tools/build.py --android-platform 35
 ```
 
 For testing a local build, install `dist/live-activities-<version>.zip` with **Plugin Manager > Developer Tools > Install from ZIP**, on the kiosk or in the remote admin. Then enable it.
+
+### Checks on a device for 0.5.0
+
+- On KS 2026.12.11 or later, add a Timers activity with Controls on and start a voice timer. Over the screensaver and, with **Show over the dashboard** on, over the dashboard: the countdown must move each second without a flicker or a skipped second, and the bar fill with it. Hold a finger on a button while it counts: the press must still work.
+- Pause, Resume and Cancel it, and Dismiss one that rings. Share a timer from another kiosk and check its card names that kiosk and its buttons change it there.
+- Let the screensaver go and come back, and turn the screen off and on: the countdown must be right when it shows again.
+- On a release before 2026.12.11, the plugin's status must say Timers need 2026.12.11 while other activities still show.
 
 ### Checks on a device for 0.3.2
 

@@ -3,17 +3,18 @@
   "apiVersion": 1,
   "id": "live-activities",
   "name": "Live Activities",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "minAppVersion": "2026.11.12",
   "minAndroidSdk": 26,
   "entryClass": "liveactivities.ks.LiveActivitiesPlugin",
-  "description": "Shows Home Assistant live activities as native cards over the screensaver: appliances, vacuums, climate, charging, solar, travel times and any other entity. Each card shows a status, a progress bar or current and target values, a Live or Reconnecting label and optional controls.",
+  "description": "Shows Home Assistant live activities as native cards over the screensaver: appliances, vacuums, climate, charging, solar, travel times, any other entity and the kiosk's own timers. Each card shows a status, a progress bar or current and target values, a Live or Reconnecting label and optional controls.",
   "author": "jtscott",
   "license": "Apache-2.0",
   "icon": "icon.png",
   "capabilities": [
     "overlay",
     "host.read",
+    "host.control",
     "ha"
   ],
   "groups": [
@@ -47,7 +48,7 @@
         "icon": "icon"
       },
       "default": [],
-      "description": "Cards show in this order. Together the activities can read up to 16 entities, the most Kiosk Satellite follows for one plugin.",
+      "description": "Cards show in this order. Together the activities can read up to 16 entities, the most Kiosk Satellite follows for one plugin. A Timers activity reads none: it shows one card per timer the kiosk shows, its own and shared ones, ringing first, and they count toward Maximum cards. Only the first Timers activity is used.",
       "fields": [
         {
           "key": "type",
@@ -57,16 +58,21 @@
             "Appliance",
             "Vacuum",
             "Climate",
-            "Custom"
+            "Custom",
+            "Timers"
           ],
           "default": "Appliance",
-          "description": "A starting point. Vacuum and Climate read their entity's own attributes and offer its controls. Appliance and Custom show what Values sets and can run a script or button."
+          "description": "A starting point. Vacuum and Climate read their entity's own attributes and offer its controls. Appliance and Custom show what Values sets and can run a script or button. Timers shows the kiosk's own timers, with Kiosk Satellite or the sharing kiosk as the heading, and needs Kiosk Satellite 2026.12.11 or later."
         },
         {
           "key": "entity",
           "type": "entity",
           "title": "Entity",
           "required": true,
+          "visibleWhen": {
+            "key": "type",
+            "notEquals": "Timers"
+          },
           "description": "Appliance: its status or operation state sensor. Vacuum: the vacuum. Climate: the thermostat. Custom: any entity. Its state is the card's status unless Values sets one.",
           "includeHidden": true
         },
@@ -81,6 +87,10 @@
           "type": "string",
           "title": "Title",
           "default": "",
+          "visibleWhen": {
+            "key": "type",
+            "notEquals": "Timers"
+          },
           "description": "Empty uses the entity's name."
         },
         {
@@ -88,6 +98,10 @@
           "type": "icon",
           "title": "Icon",
           "default": "",
+          "visibleWhen": {
+            "key": "type",
+            "notEquals": "Timers"
+          },
           "description": "Empty uses the entity's icon, if it has one, or the type's."
         },
         {
@@ -101,6 +115,10 @@
             "Current/target"
           ],
           "default": "Automatic",
+          "visibleWhen": {
+            "key": "type",
+            "notEquals": "Timers"
+          },
           "description": "Automatic shows current and target for Climate, a progress bar when Values has a Progress row, otherwise the status and values."
         },
         {
@@ -117,6 +135,10 @@
             ]
           },
           "default": [],
+          "visibleWhen": {
+            "key": "type",
+            "notEquals": "Timers"
+          },
           "description": "What the card shows besides the entity's state, such as time left, a progress sensor or a battery level. Each kind uses its first row.",
           "fields": [
             {
@@ -216,6 +238,10 @@
             "When state is not"
           ],
           "default": "Always",
+          "visibleWhen": {
+            "key": "type",
+            "notEquals": "Timers"
+          },
           "description": "When the card shows, from an entity's state in Home Assistant."
         },
         {
@@ -247,9 +273,12 @@
           "default": false,
           "visibleWhen": {
             "key": "type",
-            "equals": "Climate"
+            "equals": [
+              "Climate",
+              "Timers"
+            ]
           },
-          "description": "Cooler and Warmer, within the thermostat's limits and step."
+          "description": "Climate: Cooler and Warmer, within the thermostat's limits and step. Timers: Pause or Resume and Cancel, or Dismiss while a timer rings."
         },
         {
           "key": "vacuumControls",
@@ -486,7 +515,7 @@
       "title": "Show over the dashboard",
       "default": false,
       "group": "Layout",
-      "description": "Also show the cards while the screensaver is off, only those whose Show condition is met. They sit over the dashboard, under Kiosk Satellite's own pages and menu, and nothing is drawn while no card shows. Their entities stay followed while this is on, even when no card shows."
+      "description": "Also show the cards while the screensaver is off, only those whose Show condition is met. They sit over the dashboard, under Kiosk Satellite's own pages, views and Quick Controls, and nothing is drawn while no card shows. Their entities stay followed while this is on, even when no card shows."
     },
     {
       "key": "maxCards",

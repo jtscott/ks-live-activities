@@ -22,7 +22,7 @@ except ValueError as error:
     raise SystemExit(str(error)) from error
 sources = [*sorted((root / 'sdk/src').rglob('*.java')), *sorted((root / 'src').rglob('*.java')), *sorted((root / 'tests').rglob('*.java'))]
 with tempfile.TemporaryDirectory(prefix='kiosk-plugin-test-') as directory:
-    subprocess.run([tool('javac'), '--release', '8', '-cp', platform, '-d', directory, *map(str, sources)], check=True)
+    subprocess.run([tool('javac'), '-encoding', 'UTF-8', '--release', '8', '-cp', platform, '-d', directory, *map(str, sources)], check=True)
     # Once in UTC and once in a zone with daylight saving, so nothing leans on the device's zone by accident.
     for zone in ['UTC', 'America/Denver']:
         subprocess.run([tool('java'), '-ea', f'-Duser.timezone={zone}', '-cp', os.pathsep.join([directory, platform]), 'liveactivities.ks.LiveActivitiesTest'], check=True)

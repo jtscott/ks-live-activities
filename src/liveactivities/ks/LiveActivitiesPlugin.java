@@ -33,6 +33,8 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
     /** Whether the Clock screensaver shows its Night colors, and which. */
     static final String APPEARANCE_EVENT = "screensaver.appearance";
     static final String ENTITY_EVENT = "ha.entity.";
+    /** The kiosk's own timers, for a Timers activity. KS 2026.12.11 and later. */
+    static final String TIMERS_EVENT = "timers.state";
     static final long SENT_MS = 4_000, FAILED_MS = 12_000;
 
     private PluginHost host;
@@ -67,6 +69,15 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
     /** Lookups Home Assistant could not answer are asked again later; one wait at a time. */
     private boolean lookupsQueued;
     private String subscribeError;
+    /** The timers KS shows, in its order, or null until it says. Only while a Timers activity is followed. */
+    private volatile List<Cards.Timer> timers;
+    /** Bumped by each timers.state event, start, stop and turning Timers off, so an older read never wins. */
+    private volatile int timersRevision;
+    private volatile boolean timersWatching;
+    /** KS before 2026.12.11 refused the event. Asked again only at the next start. */
+    private volatile boolean timersUnsupported;
+    /** A busy subscription's retry is queued, so a settings change does not queue another. */
+    private volatile boolean timersRetryQueued;
     /** Per card entity, its integration's domain; "" where Home Assistant could not say. For the Integration heading. */
     private final Map<String, String> platforms = new HashMap<>();
     /** Per integration domain, its name, such as LG ThinQ; "" where Home Assistant could not say. */
@@ -101,6 +112,7 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         this.host = host;
         alive = true;
         settings = Settings.parse(values);
+        reset();
         host.subscribe(SAVER_EVENT);
         try {
             host.subscribe("alarm.state");
@@ -122,14 +134,18 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         }
         ask(host, saverRevision, 0);
         readAlarm(host, 1);
+        watchTimers(host, 1);
         refresh();
     }
 
     @Override public synchronized void configure(Map<String, Object> values) {
         settings = Settings.parse(values);
-        // A removed activity's action may still answer. Its reply finds no pending entry and is dropped.
-        pending.keySet().retainAll(keysOf(settings.followed));
-        feedback.keySet().retainAll(keysOf(settings.followed));
+        // A removed activity's action may still answer. Its reply finds no pending entry and is dropped. A timer card's
+        // key is its row's key, a slash and the timer's ID.
+        Set<String> rows = keysOf(settings.followed);
+        pending.keySet().removeIf(key -> !rows.contains(row(key)));
+        feedback.keySet().removeIf(key -> !rows.contains(row(key)));
+        watchTimers(host, 1);
         // Only a different set of entities touches Home Assistant; looks alone just redraw.
         refresh();
     }
@@ -152,6 +168,10 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
             appearance(payload);
         } else if (event.equals("ks.alarm.state")) {
             alarm(payload.get("phase"));
+        } else if (event.equals("ks." + TIMERS_EVENT)) {
+            if (!timersWatching) return; // late, after Timers was turned off
+            timersRevision++;
+            timers(payload);
         } else if (event.startsWith("ks." + ENTITY_EVENT)) {
             String id = event.substring(("ks." + ENTITY_EVENT).length());
             if (!subscribed.contains(id)) return; // a late event for an entity no card reads now
@@ -180,6 +200,8 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         // KS revokes the host, its subscriptions and the overlay before calling stop.
         alive = false;
         host = null;
+        // No unsubscribe: the host is revoked by now, and KS drops the subscriptions itself.
+        reset();
         if (handler != null) handler.removeCallbacksAndMessages(null);
     }
 
@@ -191,6 +213,10 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         Cards.Pending waiting = pending.get(key);
         // A tap Android queued before the cards hid, such as for an alarm, must not reach the device.
         if (!alive || host == null || !shown || (waiting != null && !waiting.done)) return;
+        if (key.indexOf('/') >= 0) {
+            pressTimer(key, actionId, target);
+            return;
+        }
         Settings.Activity activity = settings.followed(key);
         Cards.Card card = activity == null ? null : card(activity, ZonedDateTime.now(clock()));
         Cards.Action action = card == null ? null : card.action(actionId);
@@ -217,6 +243,151 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         refresh();
     }
 
+    /** What one session knew, forgotten at stop and start: KS dropped its subscriptions and its calls' answers. */
+    private void reset() {
+        pending.clear();
+        feedback.clear();
+        shown = false;
+        shownSpec = null;
+        posted = null;
+        subscribed.clear();
+        heard.clear();
+        refreshQueued.clear();
+        saverActive = null;
+        previewing = false;
+        timers = null;
+        timersWatching = false;
+        timersUnsupported = false;
+        timersRetryQueued = false;
+        timersRevision++;
+        lookingUp = false;
+        lookupsQueued = false;
+        unitAsked = false;
+        awaitingAlarm = false; // start sets it again once the alarm event is followed
+        alarmActive = false;
+        cleared = false;
+        held = false;
+        viewed = false;
+        night = null;
+        // Answers to the last session's reads are older than anything this one hears.
+        saverRevision++;
+        appearanceRevision++;
+    }
+
+    /** A timer card's button: one controlTimer for the timer the card was drawn for, if KS still shows it. */
+    private void pressTimer(String key, String actionId, String target) {
+        Settings.Activity activity = settings.followed(row(key));
+        Cards.Timer timer = activity == null ? null : timer(key.substring(key.indexOf('/') + 1));
+        if (timer == null) return; // gone since the card was drawn
+        Cards.Action action = Cards.timerCard(activity, timer, null, null, ZonedDateTime.now(clock())).action(actionId);
+        if (action == null || !action.enabled || !action.target.equals(target)) return;
+        Map<String, Object> arguments = new HashMap<>();
+        arguments.put("id", timer.id);
+        arguments.put("action", Cards.timerCommand(actionId));
+        final Cards.Pending sent = new Cards.Pending(actionId, action.label.toLowerCase(Locale.ROOT), null);
+        try {
+            host.executeCommand("controlTimer", arguments, (ok, data, error) -> answered(key, sent, ok, error));
+            pending.put(key, sent);
+            feedback.remove(key);
+        } catch (IllegalStateException busy) {
+            feedback.put(key, new Cards.Feedback("Kiosk Satellite is busy. Try again.", true, clock().instant().plusMillis(FAILED_MS)));
+        }
+        refresh();
+    }
+
+    private Cards.Timer timer(String id) {
+        List<Cards.Timer> now = timers;
+        if (now != null) for (Cards.Timer timer : now) if (timer.id.equals(id)) return timer;
+        return null;
+    }
+
+    /** The activity part of a card key: a timer card's is its row's key, a slash and the timer's ID. */
+    static String row(String key) {
+        int slash = key.indexOf('/');
+        return slash < 0 ? key : key.substring(0, slash);
+    }
+
+    /**
+     * Follows timers.state while a Timers activity is followed, whatever the screensaver does: the event does not restart
+     * KS's Home Assistant connection. Only a refused subscription means an older KS; a busy one is tried again.
+     */
+    private void watchTimers(final PluginHost host, final int delaySeconds) {
+        if (!alive || host == null) return;
+        if (settings.timers == null) {
+            if (timersWatching) {
+                try {
+                    host.unsubscribe(TIMERS_EVENT);
+                } catch (RuntimeException gone) {
+                    // Revoked, or never there: nothing to let go of.
+                }
+            }
+            if (timersWatching || timersRetryQueued) {
+                timersWatching = false;
+                timersRetryQueued = false; // its retry is a no-op now, and turning Timers on again subscribes at once
+                timers = null;
+                timersRevision++;
+            }
+            return;
+        }
+        if (timersWatching || timersUnsupported || timersRetryQueued) return;
+        try {
+            host.subscribe(TIMERS_EVENT);
+        } catch (IllegalArgumentException olderHost) {
+            timersUnsupported = true;
+            return;
+        } catch (IllegalStateException busy) {
+            timersRetryQueued = true;
+            retryTimers(host, timersRevision, delaySeconds);
+            return;
+        }
+        timersWatching = true;
+        timersRevision++; // a retry left from an earlier watch reads nothing
+        readTimers(host, 1);
+    }
+
+    private synchronized void readTimers(final PluginHost host, final int delaySeconds) {
+        if (!alive || !timersWatching) return;
+        final int seen = timersRevision;
+        try {
+            host.executeCommand("getTimers", Collections.<String, Object>emptyMap(), (ok, data, error) -> {
+                synchronized (this) {
+                    if (!alive || !timersWatching || seen != timersRevision) return; // an event already said more
+                    if (ok && data instanceof Map) timers((Map<?, ?>) data);
+                    else retryTimers(host, seen, delaySeconds); // a timeout or failure, never a sign of an older KS
+                }
+            });
+        } catch (IllegalStateException busy) {
+            retryTimers(host, seen, delaySeconds);
+        }
+    }
+
+    /** 1, 2, 4 … 30 seconds apart, as for the alarm state. An event, a new watch, Timers off, stop or start since cancel it. */
+    private void retryTimers(final PluginHost host, final int revision, final int delaySeconds) {
+        later.run(() -> {
+            synchronized (this) {
+                if (!alive || host != this.host || revision != timersRevision) return;
+                if (!timersWatching) {
+                    timersRetryQueued = false;
+                    watchTimers(host, Math.min(30, delaySeconds * 2));
+                    refresh();
+                } else {
+                    readTimers(host, Math.min(30, delaySeconds * 2));
+                }
+            }
+        }, delaySeconds * 1000L);
+    }
+
+    private void timers(Map<?, ?> data) {
+        List<Cards.Timer> next = Collections.unmodifiableList(Cards.timers(data));
+        timers = next;
+        // A press on a timer that went finds no entry to answer; its note goes with it.
+        Set<String> keys = new HashSet<>();
+        if (settings.timers != null) for (Cards.Timer timer : next) keys.add(settings.timers.key + "/" + timer.id);
+        pending.keySet().removeIf(key -> key.indexOf('/') >= 0 && !keys.contains(key));
+        feedback.keySet().removeIf(key -> key.indexOf('/') >= 0 && !keys.contains(key));
+        refresh();
+    }
+
     private synchronized void answered(String key, Cards.Pending sent, boolean ok, String error) {
         // Stopped, or the activity was removed or changed while the call was out.
         if (!alive || pending.get(key) != sent) return;
@@ -225,16 +396,17 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         if (ok && sent.target != null && (reported == null || Math.abs(reported - sent.target) > 1e-9)) sent.done = true;
         else pending.remove(key);
         long ms = ok ? SENT_MS : FAILED_MS;
-        feedback.put(key, new Cards.Feedback(ok ? capitalize(sent.label) + " sent" : failure(sent.label, error), !ok, clock().instant().plusMillis(ms)));
+        String said = ok ? capitalize(sent.label) + " sent" : failure(sent.label, error, key.indexOf('/') >= 0);
+        feedback.put(key, new Cards.Feedback(said, !ok, clock().instant().plusMillis(ms)));
         refresh();
     }
 
     private synchronized void readAlarm(final PluginHost host, final int delaySeconds) {
-        if (!alive || !awaitingAlarm) return;
+        if (!alive || !awaitingAlarm || host != this.host) return;
         try {
             host.executeCommand("getAlarmState", Collections.<String, Object>emptyMap(), (ok, data, error) -> {
                 synchronized (this) {
-                    if (!alive || !awaitingAlarm) return; // An event already supplied a newer phase.
+                    if (!alive || !awaitingAlarm || host != this.host) return; // An event already supplied a newer phase.
                     if (ok && data instanceof Map && alarm(((Map<?, ?>) data).get("phase"))) return;
                     retryAlarm(host, delaySeconds);
                 }
@@ -245,7 +417,13 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
     }
 
     private void retryAlarm(PluginHost host, int delaySeconds) {
-        later.run(() -> readAlarm(host, Math.min(30, delaySeconds * 2)), delaySeconds * 1000L);
+        later.run(() -> {
+            try {
+                readAlarm(host, Math.min(30, delaySeconds * 2));
+            } catch (RuntimeException sessionEnded) {
+                // On the main thread: a revoked host must not end the app.
+            }
+        }, delaySeconds * 1000L);
     }
 
     private boolean alarm(Object phase) {
@@ -329,7 +507,13 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
 
     /** What went wrong, without "code:". A timeout may still have worked, so it says to look rather than retrying. */
     static String failure(String label, String error) {
+        return failure(label, error, false);
+    }
+
+    /** [kiosk]: a timer control, which KS itself answers. */
+    static String failure(String label, String error, boolean kiosk) {
         String text = error == null ? "" : error;
+        if (kiosk && text.startsWith("timeout")) return "No answer from Kiosk Satellite. Check the timer before trying " + label + " again.";
         if (text.startsWith("timeout")) return "No answer from Home Assistant. Check the device before trying " + label + " again.";
         if (text.startsWith("busy") || text.startsWith("too_many")) return "Kiosk Satellite is busy. Try again.";
         int colon = text.indexOf(": ");
@@ -438,6 +622,16 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         feedback.values().removeIf(f -> !f.until.isAfter(now.toInstant()));
         List<Cards.Card> cards = new ArrayList<>();
         for (Settings.Activity activity : settings.followed) {
+            if (activity == settings.timers) {
+                List<Cards.Timer> shownTimers = timers;
+                if (shownTimers != null) {
+                    for (Cards.Timer timer : shownTimers) {
+                        String key = activity.key + "/" + timer.id;
+                        cards.add(Cards.timerCard(activity, timer, pending.get(key), feedback.get(key), now));
+                    }
+                }
+                continue;
+            }
             if (temperatureUnit == null && !unitAsked && subscribed.contains(activity.entity) && Cards.needsUnit(activity, heard.get(activity.entity))) askUnit();
             Cards.Card card = card(activity, now);
             if (card != null) cards.add(card);
@@ -584,16 +778,23 @@ public final class LiveActivitiesPlugin implements KioskPlugin {
         } else {
             int n = settings.followed.size();
             int showing = board.cards.size();
-            host.status(n + (n == 1 ? " activity. " : " activities. ")
+            // Timers alone read no entity, so there is nothing to wait for from Home Assistant, nor a Show condition.
+            boolean entities = !settings.entities.isEmpty();
+            String timerNote = settings.timers == null ? ""
+                : timersUnsupported ? " Timers need Kiosk Satellite 2026.12.11 or later."
+                : timers == null ? " Waiting for Kiosk Satellite's timers."
+                : timers.isEmpty() ? " No timers running." : "";
+            host.status((n + (n == 1 ? " activity. " : " activities. ")
                 + (shown ? showing + " showing now."
                     : settings.dashboard && saverActive == null ? "Waiting for Kiosk Satellite."
                     : settings.dashboard && Boolean.FALSE.equals(saverActive)
                         ? (alarmActive ? "Hidden during the alarm." : !board.cards.isEmpty() ? "Waiting to show them."
+                            : !entities ? ""
                             : !settings.entities.stream().allMatch(id -> heard.containsKey(id) && (heard.get(id).known
                                 || "missing".equals(heard.get(id).status) || "too_large".equals(heard.get(id).status)))
                                 ? "Waiting for Home Assistant."
                             : "None meets its Show condition now.")
-                    : "They show with the screensaver."), false);
+                    : "They show with the screensaver.") + timerNote).replace(".  ", ". ").trim(), false);
         }
     }
 }
