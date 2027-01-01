@@ -438,7 +438,8 @@ final class ActivityOverlay implements OverlayFactory {
                 if (c.primary != null) {
                     final TextView primary = single(c.primary.format(now, locale), 22, 600, "onSurface");
                     primary.setGravity(Gravity.END);
-                    right.addView(primary);
+                    // As wide as its text: at the column's width, Android cuts a countdown off when its new digits are wider.
+                    right.addView(primary, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
                     final Cards.Value value = c.primary;
                     if (value.seconds) {
                         if (phase == 0) phase = value.until.toEpochMilli();
