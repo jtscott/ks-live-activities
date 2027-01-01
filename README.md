@@ -72,7 +72,7 @@ adb shell 'getprop ro.product.device; getprop ro.build.version.release; getprop 
 - **16 entities in all.** Kiosk Satellite follows at most 16 entities for one plugin. Activities count in list order, and one that would pass 16 is left out whole and named in the plugin's status. A Timers activity reads no entity and does not count.
 - **Timers come from Kiosk Satellite itself.** While a Timers activity is on, the plugin follows `timers.state` and reads `getTimers` once, whether or not the cards show, since that touches no Home Assistant connection. A failed read is tried again after 1, 2, 4 and up to 30 seconds. A running timer counts down each second from the end time Kiosk Satellite gives, on the kiosk's own clock; only its countdown and bar change in place, so a tap is never lost to it.
 - **One overlay, updated in place.** The cards are one native overlay drawn with `onTop(true)`, so they sit over the screensaver. Over the dashboard it is drawn in the dashboard's plane instead, under Kiosk Satellite's pages, views and Quick Controls (the menu on releases before 2026.12.27). Kiosk Satellite builds an overlay's view slowly on low-power panels, so the cards change inside it instead of replacing it. While a finger is on the cards, updates wait and are drawn when it lifts, so a value changing mid-tap never cancels the tap. Back leaves the overlay alone.
-- **Taps.** Tap a card button to use it or **+N more** to see additional cards. Taps outside the stack follow KS’s screensaver dismissal settings. With **Only chosen people dismiss it** enabled, an outside tap leaves the screensaver up.
+- **Taps.** Tap a card button to use it or **+N more** to see additional cards. Taps outside the stack follow KS’s screensaver dismissal settings. With **Only allowed users dismiss it** enabled, an outside tap leaves the screensaver up.
 
 ### What a card shows
 
@@ -232,7 +232,7 @@ The plugin reads the alarm phase and, for a Timers activity, the kiosk's timers 
 
 ## Credits
 
-- [Kiosk Satellite](https://github.com/jxlarrea/kiosk-satellite) by Javier Larrea, whose [plugin SDK and tools](https://github.com/jxlarrea/kiosk-satellite-plugins) (Apache-2.0) are in `sdk/` and `tools/`, taken from that repository on 2026-10-26 and last refreshed on 2026-12-20. `tools/community_plugins.py` adds one change: it checks each DEX file's declared size and reads at most its declared size, so a small compressed JAR cannot expand in memory before it is refused, and it refuses a forged size or broken data as an invalid JAR.
+- [Kiosk Satellite](https://github.com/jxlarrea/kiosk-satellite) by Javier Larrea, whose [plugin SDK and tools](https://github.com/jxlarrea/kiosk-satellite-plugins) (Apache-2.0) are in `sdk/` and `tools/`, taken from that repository on 2026-10-26 and last refreshed on 2027-01-01. `tools/community_plugins.py` adds one change: it checks each DEX file's declared size and reads at most its declared size, so a small compressed JAR cannot expand in memory before it is refused, and it refuses a forged size or broken data as an invalid JAR.
 
 ## Development
 
@@ -249,9 +249,9 @@ python3 tools/build.py --android-platform 35
 
 For testing a local build, install `dist/live-activities-<version>.zip` with **Plugin Manager > Developer Tools > Install from ZIP**, on the kiosk or in the remote admin. Then enable it.
 
-### Checks on a device for 0.5.0
+### Checks on a device for 0.5.1
 
-- On KS 2026.12.11 or later, add a Timers activity with Controls on and start a voice timer. Over the screensaver and, with **Show over the dashboard** on, over the dashboard: the countdown must move each second without a flicker or a skipped second, and the bar fill with it. Hold a finger on a button while it counts: the press must still work.
+- On KS 2026.12.11 or later, add a Timers activity with Controls on and start a voice timer. Over the screensaver and, with **Show over the dashboard** on, over the dashboard: the countdown must move each second without a flicker or a skipped second, and the bar fill with it. A five-minute timer at Size 100 and 120 must never show an ellipsis, and the title must not re-wrap. Hold a finger on a button while it counts: the press must still work.
 - Pause, Resume and Cancel it, and Dismiss one that rings. Share a timer from another kiosk and check its card names that kiosk and its buttons change it there.
 - Let the screensaver go and come back, and turn the screen off and on: the countdown must be right when it shows again.
 - On a release before 2026.12.11, the plugin's status must say Timers need 2026.12.11 while other activities still show.
@@ -260,7 +260,7 @@ For testing a local build, install `dist/live-activities-<version>.zip` with **P
 
 - With preview off on KS 2026.11.30 or later, enable the plugin while a test alarm is already ringing. The alarm controls should remain visible and tappable. Snooze, let it ring again and stop it. Check that the cards return only when the screensaver is still active and otherwise allows them. Repeat with sunrise enabled and with the Clock’s night widgets hidden.
 - During a test alarm, start and end **Show preview**. Only the explicit preview should put cards over the alarm.
-- Compare an outside tap with **Only chosen people dismiss it** off and on (KS 2026.11.32+). With the lock on and no chosen person present, an outside tap must leave the screensaver up. Try **+N more** separately and record whether the stack expands without dismissing the screensaver.
+- Compare an outside tap with **Only allowed users dismiss it** off and on (KS 2026.11.32+). With the lock on and no allowed user present, an outside tap must leave the screensaver up. Try **+N more** separately and record whether the stack expands without dismissing the screensaver.
 
 ### Checks on a device for 0.3.0
 

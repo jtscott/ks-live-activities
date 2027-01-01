@@ -106,7 +106,7 @@ class FakeGitHub:
             return [self.release, older]
         if path == f'/repos/{REPO}/commits/refs/tags/{TAG}':
             return self.tag_revision.encode()
-        for version in ('2026.10.40', '2026.12.20', '2026.12.28'):
+        for version in ('2026.10.40', '2026.12.20', '2026.12.28', '2027.1.1'):
             if path == f'/repos/{cp.APP_REPOSITORY}/releases/tags/{version}':
                 return {'draft': False, 'prerelease': False, 'tag_name': version}
         raise LookupError(path)
@@ -447,6 +447,28 @@ class SubmissionTest(unittest.TestCase):
         self.assertEqual(results['appVersion'], f'The microphone capability needs Kiosk Satellite {mic_release} or later. '
                                                 f'Set minAppVersion to {mic_release} or a newer release')
         self.assertEqual(facts['minAppVersion'], mic_release)
+        speak_release = cp.CAPABILITY_APP_VERSIONS['voice.speak']
+        speak = manifest(capabilities=['voice.speak'])
+        results, facts = cp.check_submission(FakeGitHub(speak, package(speak)), REPO, 'alice', 'x', [])
+        self.assertEqual(results['appVersion'], f'The voice.speak capability needs Kiosk Satellite {speak_release} or later. '
+                                                f'Set minAppVersion to {speak_release} or a newer release')
+        self.assertEqual(facts['minAppVersion'], speak_release)
+        audio = manifest(capabilities=['playback.audio', 'visualizer'])
+        results, facts = cp.check_submission(FakeGitHub(audio, package(audio)), REPO, 'alice', 'x', [])
+        self.assertEqual(results['appVersion'], 'The playback.audio and visualizer capabilities need Kiosk Satellite '
+                                                '2026.12.45 or later. Set minAppVersion to 2026.12.45 or a newer release')
+        self.assertEqual(facts['minAppVersion'], '2026.12.45')
+        system_release = cp.CAPABILITY_APP_VERSIONS['overlay.system']
+        system = manifest(capabilities=['overlay', 'overlay.system'])
+        results, facts = cp.check_submission(FakeGitHub(system, package(system)), REPO, 'alice', 'x', [])
+        self.assertEqual(results['appVersion'], f'The overlay.system capability needs Kiosk Satellite {system_release} or later. '
+                                                f'Set minAppVersion to {system_release} or a newer release')
+        self.assertEqual(facts['minAppVersion'], system_release)
+        # The next month's first release is newer, so a manifest that names it passes.
+        system = manifest(capabilities=['overlay.system'], minAppVersion='2027.1.1')
+        results, facts = cp.check_submission(FakeGitHub(system, package(system)), REPO, 'alice', 'x', [])
+        self.assertTrue(all(error is None for error in results.values()), results)
+        self.assertEqual((facts['capabilities'], facts['minAppVersion']), (['overlay.system'], '2027.1.1'))
 
     def test_a_card_sized_to_its_content_names_the_release_that_takes_it(self):
         # The manifest names 2026.10.40, which refuses the card's size.
@@ -464,6 +486,23 @@ class SubmissionTest(unittest.TestCase):
         self.assertIsNone(cp.card_extra(fixed))
         self.assertEqual(cp.app_version_for_index(fixed), cp.DASHBOARD_APP_VERSION)
         self.assertNotIn('appVersionNeed', cp.build_index(github, [{'repository': REPO, 'id': 'weather', 'added': '2026-10-01'}])['plugins'][0])
+
+    def test_a_card_groups_its_settings(self):
+        def grouped(group):
+            data = dashboard_manifest()
+            data['dashboard']['cards'][0]['settings'][0]['group'] = group
+            return data
+        good = grouped('Data source')
+        cp.validate_manifest(good)
+        self.assertEqual(cp.app_version_for_index(good), cp.CARD_GROUPS_APP_VERSION)
+        github = FakeGitHub(good, package(good, dashboard_files(), code=False))
+        results, _ = cp.check_submission(github, REPO, 'alice', 'x', [])
+        self.assertIn('settings in groups', results['appVersion'])
+        self.assertIn(cp.CARD_GROUPS_APP_VERSION, results['appVersion'])
+        self.assertFalse(cp.groups_card_settings(dashboard_manifest()))
+        for bad in ('', ' ', 'x' * 41, 3, None):
+            with self.assertRaises(ValueError, msg=bad):
+                cp.validate_manifest(grouped(bad))
 
     def test_a_card_keeps_rows_and_brings_a_popup(self):
         def doors(**more):
@@ -643,6 +682,78 @@ class TokenTest(unittest.TestCase):
         self.assertNotIn('Authorization', sent[1][2])
         with self.assertRaises(ValueError):
             github.get('https://example.com/x', 10)
+
+
+class ViewManifestTest(unittest.TestCase):
+    def test_coded_and_codeless_view_plugins_validate(self):
+        coded = manifest(
+            minAppVersion=cp.CAPABILITY_APP_VERSIONS['view'],
+            capabilities=['view'],
+            views=[
+                {
+                    'key': 'board',
+                    'title': 'Board',
+                    'icon': 'mdi:view-dashboard-outline',
+                    'layout': 'standard',
+                    'tabs': [{'id': 'main', 'label': 'Main', 'icon': 'mdi:home'}],
+                    'actions': [{'id': 'add', 'label': 'Add', 'icon': 'mdi:plus', 'primary': True}],
+                },
+                {
+                    'key': 'pulse',
+                    'title': 'Pulse',
+                    'layout': 'full_bleed',
+                    'template': 'views/pulse.json',
+                },
+            ],
+        )
+        cp.validate_manifest(coded)
+        cp.validate_package(package(coded, {'assets/views/pulse.json': '{"type": "box"}'}), coded)
+
+        codeless = {
+            'schemaVersion': 1,
+            'id': 'pulse-views',
+            'name': 'Pulse Views',
+            'version': '1.0.0',
+            'apiVersion': 1,
+            'minAndroidSdk': 24,
+            'minAppVersion': cp.CAPABILITY_APP_VERSIONS['view'],
+            'description': 'Template-only views',
+            'author': 'Alice',
+            'license': 'MIT',
+            'capabilities': ['view'],
+            'settings': [],
+            'views': [{'key': 'pulse', 'title': 'Pulse', 'template': 'views/pulse.json'}],
+        }
+        cp.validate_manifest(codeless)
+        cp.validate_package(package(codeless, {'assets/views/pulse.json': '{"type": "box"}'}, code=False), codeless)
+
+    def test_rejects_invalid_view_declarations(self):
+        with self.assertRaisesRegex(ValueError, 'view capability'):
+            cp.validate_manifest(manifest(views=[{'key': 'board', 'title': 'Board'}]))
+        codeless_no_tpl = {
+            'schemaVersion': 1,
+            'id': 'bad-views',
+            'name': 'Bad Views',
+            'version': '1.0.0',
+            'apiVersion': 1,
+            'minAndroidSdk': 24,
+            'minAppVersion': cp.CAPABILITY_APP_VERSIONS['view'],
+            'description': 'Missing template on codeless view',
+            'author': 'Alice',
+            'license': 'MIT',
+            'capabilities': ['view'],
+            'settings': [],
+            'views': [{'key': 'board', 'title': 'Board'}],
+        }
+        with self.assertRaisesRegex(ValueError, 'without code needs a template'):
+            cp.validate_manifest(codeless_no_tpl)
+        coded_tpl = manifest(
+            minAppVersion=cp.CAPABILITY_APP_VERSIONS['view'],
+            capabilities=['view'],
+            views=[{'key': 'pulse', 'title': 'Pulse', 'template': 'views/pulse.json'}],
+        )
+        with self.assertRaisesRegex(ValueError, 'plugin view template'):
+            cp.validate_package(package(coded_tpl), coded_tpl)
 
 
 if __name__ == '__main__':
